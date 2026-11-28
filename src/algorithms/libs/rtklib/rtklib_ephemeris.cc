@@ -65,6 +65,9 @@ const double MAXCCORSSR = 1e-6 * SPEED_OF_LIGHT_M_S; /* max clock correction of 
 const double MAXAGESSR = 90.0;                       /* max age of ssr orbit and clock (s) */
 const double MAXAGESSR_HRCLK = 10.0;                 /* max age of ssr high-rate clock (s) */
 const double STD_BRDCCLK = 30.0;                     /* error of broadcast clock (m) */
+const double STD_HAS_ORBIT = 0.1;                    /* accuracy of a satellite position with Galileo HAS corrections, per axis (m) */
+const double STD_HAS_CLOCK = 0.2;                    /* accuracy of a satellite clock with Galileo HAS corrections (m) */
+const double STD_NO_ACCURACY_PREDICTION = 6144.0;    /* accuracy assigned to a navigation message without accuracy prediction (m) */
 
 const int MAX_ITER_KEPLER = 30; /* max number of iteration of Kelpler */
 
@@ -221,6 +224,35 @@ static double cnav_uraeph(gtime_t time, const eph_t *eph)
 
     const double composite_ura_m = std::hypot(cnav_ura_upper_bound_m(eph->cnav_uraed), ned_ura_m);
     return std::isfinite(composite_ura_m) ? composite_ura_m : 6144.0;
+}
+
+
+/* variance of a satellite with galileo has corrections -------------------------
+ * variance of the position and clock of a satellite with Galileo HAS corrections
+ * args   : gtime_t teph     I   time to select ephemeris (gpst)
+ *          int    sat       I   satellite number
+ *          nav_t  *nav      I   navigation data
+ *          double var       I   variance by broadcast ephemeris (m^2)
+ * return : variance (m^2). It is var if the broadcast ephemeris of the satellite
+ *          has no HAS corrections, or no accuracy prediction
+ * notes  : the accuracy index of the navigation message describes the broadcast
+ *          orbit and clock, and the HAS message has no accuracy indicator. The
+ *          accuracies are those of the Galileo HAS Reference User Algorithm TN,
+ *          Issue 1.0, Appendix F
+ *-----------------------------------------------------------------------------*/
+double var_has(gtime_t teph, int sat, const nav_t *nav, double var)
+{
+    if (!(satsys(sat, nullptr) & (SYS_GPS | SYS_GAL)) ||
+        var >= std::pow(STD_NO_ACCURACY_PREDICTION, 2.0))
+        {
+            return var;
+        }
+    const eph_t *eph = seleph(teph, sat, -1, nav);
+    if (eph == nullptr || !eph->apply_has_corrections)
+        {
+            return var;
+        }
+    return std::pow(STD_HAS_ORBIT, 2.0) + std::pow(STD_HAS_CLOCK, 2.0);
 }
 
 
@@ -1314,6 +1346,7 @@ int satpos(gtime_t time, gtime_t teph, int sat, int ephopt,
  *          var[i]        = obs[i] sat position and clock error variance (m^2)
  *          svh[i]        = obs[i] sat health flag
  *          if no navigation data, set 0 to rs[], dts[], var[] and svh[]
+ *          the first 2*MAXOBS observations are processed (rover and base)
  *          satellite position and clock are values at signal transmission time
  *          satellite position is referenced to antenna phase center
  *          satellite clock does not include code bias correction (tgd or bgd)
@@ -1324,7 +1357,9 @@ static void satposs_impl(gtime_t teph, const obsd_t *obs, int n, const nav_t *na
     int ephopt, double *rs, double *dts, double *var, int *svh,
     bool allow_bds_dnav_for_b1c)
 {
-    std::vector<gtime_t> time(MAXOBS);
+    /* MAXOBS observations per receiver: relpos() passes the rover and the
+       base observations together */
+    std::vector<gtime_t> time(2 * MAXOBS);
     double dt;
     double pr;
     int i;
@@ -1332,7 +1367,7 @@ static void satposs_impl(gtime_t teph, const obsd_t *obs, int n, const nav_t *na
 
     trace(3, "satposs : teph=%s n=%d ephopt=%d\n", time_str(teph, 3), n, ephopt);
 
-    for (i = 0; i < n && i < MAXOBS; i++)
+    for (i = 0; i < n && i < 2 * MAXOBS; i++)
         {
             for (j = 0; j < 6; j++)
                 {
@@ -1413,7 +1448,7 @@ static void satposs_impl(gtime_t teph, const obsd_t *obs, int n, const nav_t *na
                     *var = std::pow(STD_BRDCCLK, 2.0);
                 }
         }
-    for (i = 0; i < n && i < MAXOBS; i++)
+    for (i = 0; i < n && i < 2 * MAXOBS; i++)
         {
             trace(4, "%s sat=%2d rs=%13.3f %13.3f %13.3f dts=%12.3f var=%7.3f svh=%02X\n",
                 time_str(time[i], 6), obs[i].sat, rs[i * 6], rs[1 + i * 6], rs[2 + i * 6],

@@ -1,6 +1,7 @@
 /*!
  * \file gps_tgd_isc_test.cc
- * \brief Tests for GPS TGD / inter-signal correction application in prange()
+ * \brief Tests for GPS TGD / inter-signal correction application in prange(),
+ * and for the band scaling of the broadcast ionospheric delay in rescode()
  * \author Carles Fernandez-Prades, 2026. cfernandez(at)cttc.es
  *
  * -----------------------------------------------------------------------------
@@ -14,9 +15,16 @@
  * -----------------------------------------------------------------------------
  */
 
+#include "gnss_synchro.h"
+#include "gps_cnav_ephemeris.h"
+#include "rtklib_conversions.h"
 #include "rtklib_pntpos.h"
+#include "rtklib_rtkcmn.h"
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cmath>
+#include <map>
+#include <string>
 
 namespace
 {
@@ -38,7 +46,116 @@ void set_gps_test_ephemeris(nav_t& nav, eph_t& eph, int sat)
     nav.n = 1;
     nav.eph = &eph;
 }
+
+const double RECEIVER_LLH[3] = {30.0 * D2R, 104.0 * D2R, 500.0};
+const double SATELLITE_LLH[3] = {50.0 * D2R, 120.0 * D2R, 20200.0e3};
+
+/* One single-band measurement, as Rtklib_Solver lays it out */
+struct Single_Band_Case
+{
+    const char* name;
+    int sys;
+    int prn;
+    int slot;
+    unsigned char code;
+    double frequency_hz;
+    double slot_zero_frequency_hz;
+};
+
+double rescode_residual(const nav_t& nav, const obsd_t& observation, int ionoopt, double* azel)
+{
+    double x[NX] = {0.0};
+    double rs[6] = {0.0};
+    pos2ecef(RECEIVER_LLH, x);
+    pos2ecef(SATELLITE_LLH, rs);
+
+    double line_of_sight[3];
+    obsd_t obs = observation;
+    for (int slot = 0; slot < NFREQ; slot++)
+        {
+            if (obs.code[slot] != CODE_NONE)
+                {
+                    obs.P[slot] = geodist(rs, x, line_of_sight) + 1000.0;
+                }
+        }
+
+    prcopt_t options{};
+    options.navsys = SYS_ALL;
+    options.ionoopt = ionoopt;
+    options.tropopt = TROPOPT_OFF;
+
+    const double dts[2] = {0.0, 0.0};
+    const double vare[1] = {0.0};
+    const int svh[1] = {0};
+    const int max_residuals = 6;  // the measurement + one constraint per clock
+    double v[max_residuals] = {0.0};
+    double H[max_residuals * NX] = {0.0};
+    double var[max_residuals] = {0.0};
+    double resp[1] = {0.0};
+    int vsat[1] = {0};
+    int ns = 0;
+    rescode(1, &obs, 1, rs, dts, vare, svh, &nav, x, &options, v, H, var, azel, vsat, resp, &ns);
+    EXPECT_EQ(1, vsat[0]);
+    return v[0];
+}
+
+/* Factor rescode() applies to the GPS L1 broadcast delay */
+double applied_iono_factor(const nav_t& nav, const obsd_t& obs)
+{
+    double azel[2] = {0.0, 0.0};
+    const double residual_without_iono = rescode_residual(nav, obs, IONOOPT_OFF, azel);
+    const double residual_with_iono = rescode_residual(nav, obs, IONOOPT_BRDC, azel);
+    const double l1_delay_m = ionmodel(obs.time, nav.ion_gps, RECEIVER_LLH, azel);
+    EXPECT_GT(l1_delay_m, 0.0);
+    return (residual_without_iono - residual_with_iono) / l1_delay_m;
+}
 }  // namespace
+
+
+TEST(SppRescodeIonoTest, SingleBandMeasurementGetsTheDelayOfItsOwnCarrier)
+{
+    const Single_Band_Case cases[] = {
+        {"GPS L1 C/A", SYS_GPS, 1, 0, CODE_L1C, FREQ1, FREQ1},
+        {"GPS L2C", SYS_GPS, 1, 1, CODE_L2S, FREQ2, FREQ1},
+        {"GPS L5", SYS_GPS, 1, 2, CODE_L5X, FREQ5, FREQ1},
+        {"QZSS L5", SYS_QZS, 193, 2, CODE_L5X, FREQ5, FREQ1},
+        {"Galileo E1", SYS_GAL, 1, 0, CODE_L1B, FREQ1, FREQ1},
+        {"Galileo E5a", SYS_GAL, 1, 2, CODE_L5X, FREQ5, FREQ1},
+        {"Galileo E5b", SYS_GAL, 1, 2, CODE_L7X, FREQ7, FREQ1},
+        {"Galileo E6 alone", SYS_GAL, 1, 0, CODE_L6B, FREQ6, FREQ6},
+        {"Galileo E6, E1 lost", SYS_GAL, 1, 2, CODE_L6B, FREQ6, FREQ1},
+        {"GLONASS G1", SYS_GLO, 1, 0, CODE_L1C, FREQ1_GLO, FREQ1_GLO},
+        {"GLONASS G2", SYS_GLO, 1, 1, CODE_L2C, FREQ2_GLO, FREQ1_GLO},
+        {"BeiDou B1I", SYS_BDS, 6, 0, CODE_L2I, FREQ1_BDS, FREQ1_BDS},
+        {"BeiDou B3I", SYS_BDS, 6, 2, CODE_L6I, FREQ3_BDS, FREQ1_BDS},
+        {"GPS L5 in L5+E5b", SYS_GPS, 1, 0, CODE_L5X, FREQ5, FREQ5},
+        {"Galileo E5b in L5+E5b", SYS_GAL, 1, 2, CODE_L7X, FREQ7, FREQ5},
+    };
+
+    nav_t nav{};
+    const double klobuchar[8] = {2.0e-8, 2.2e-8, -1.2e-7, -1.2e-7, 1.2e5, 1.1e5, -1.3e5, -6.5e5};
+    for (int k = 0; k < 8; k++)
+        {
+            nav.ion_gps[k] = klobuchar[k];
+        }
+
+    for (const Single_Band_Case& test_case : cases)
+        {
+            const int sat = satno(test_case.sys, test_case.prn);
+            ASSERT_GT(sat, 0) << test_case.name;
+            nav.lam[sat - 1][0] = SPEED_OF_LIGHT_M_S / test_case.slot_zero_frequency_hz;
+            nav.lam[sat - 1][1] = SPEED_OF_LIGHT_M_S / test_case.frequency_hz;
+            nav.lam[sat - 1][2] = SPEED_OF_LIGHT_M_S / test_case.frequency_hz;
+
+            obsd_t obs{};
+            obs.sat = sat;
+            obs.time = gpst2time(2300, 100000.0);
+            obs.code[test_case.slot] = test_case.code;
+
+            EXPECT_NEAR(std::pow(FREQ1 / test_case.frequency_hz, 2.0), applied_iono_factor(nav, obs), 1.0e-6)
+                << test_case.name;
+        }
+}
 
 
 TEST(GpsTgdIscTest, SingleFrequencyL1AppliesMinusTgd)
@@ -399,4 +516,169 @@ TEST(SppVarerrTest, SnrWeightingFollowsTheMeasurementSlot)
     zero_snr_observation.P[0] = 22.0e6;
     const double variance_zero_snr = varerr(&opt, &zero_snr_observation, elevation_rad, SYS_GPS);
     EXPECT_GT(variance_zero_snr, 100.0 * variance_slot2);
+}
+
+
+TEST(GpsTgdIscTest, CnavIscsJoinTheRecordOfAnotherNavigationMessage)
+{
+    Gps_CNAV_Ephemeris cnav;
+    cnav.ISCL1 = ISC_L1CA_S;
+    cnav.ISCL2 = ISC_L2C_S;
+    cnav.ISCL5I = ISC_L5I5_S;
+    cnav.ISCL5Q = -5.0e-9;
+
+    eph_t lnav_record{};
+    add_gps_cnav_iscs(lnav_record, cnav, CODE_L1C);
+    EXPECT_DOUBLE_EQ(ISC_L1CA_S, lnav_record.isc[0]);
+    EXPECT_DOUBLE_EQ(ISC_L2C_S, lnav_record.isc[1]);
+    EXPECT_DOUBLE_EQ(ISC_L5I5_S, lnav_record.isc[2]);
+    EXPECT_DOUBLE_EQ(-5.0e-9, lnav_record.isc[3]);
+
+    // an L1C first slot keeps its ISC_L1CP (IS-GPS-800J 3.5.3.9.1)
+    eph_t l1c_record{};
+    l1c_record.isc[0] = 7.0e-9;
+    add_gps_cnav_iscs(l1c_record, cnav, CODE_L1L);
+    EXPECT_DOUBLE_EQ(7.0e-9, l1c_record.isc[0]);
+    EXPECT_DOUBLE_EQ(ISC_L2C_S, l1c_record.isc[1]);
+}
+
+
+TEST(GpsTgdIscTest, HasCorrectedRecordGetsNoCnavIscs)
+{
+    // HAS code biases replace the broadcast group delays (HAS SIS ICD 1.0
+    // Section 7.4): eph_to_rtklib() drops the TGD, and the CNAV ISCs must
+    // not be added either
+    Gps_CNAV_Ephemeris cnav;
+    cnav.ISCL1 = ISC_L1CA_S;
+    cnav.ISCL2 = ISC_L2C_S;
+    cnav.ISCL5I = ISC_L5I5_S;
+    cnav.ISCL5Q = -5.0e-9;
+
+    nav_t nav{};
+    eph_t eph{};
+    const int sat = satno(SYS_GPS, 1);
+    ASSERT_GT(sat, 0);
+    eph.sat = sat;
+    eph.apply_has_corrections = true;
+    eph.tgd[0] = 0.0;
+    add_gps_cnav_iscs(eph, cnav, CODE_L1C);
+    for (const double isc : eph.isc)
+        {
+            EXPECT_DOUBLE_EQ(0.0, isc);
+        }
+    nav.n = 1;
+    nav.eph = &eph;
+
+    // L1 C/A + L5 iono-free combination of the HAS bias-corrected pseudoranges
+    nav.lam[sat - 1][0] = L1_WAVELENGTH_M;
+    nav.lam[sat - 1][2] = L5_WAVELENGTH_M;
+    obsd_t obs{};
+    obs.sat = sat;
+    obs.P[0] = 24000000.0;
+    obs.P[2] = 24000008.0;
+    obs.code[0] = CODE_L1C;
+    obs.code[2] = CODE_L5X;
+    prcopt_t options{};
+    options.ionoopt = IONOOPT_IFLC;
+
+    const double azel[2] = {0.0, 1.0};
+    double variance = 0.0;
+    double iono_scale = -1.0;
+    const double corrected_pseudorange = prange(&obs, &nav, azel, 0, &options, &variance, &iono_scale);
+
+    const double gamma15 = std::pow(L5_WAVELENGTH_M / L1_WAVELENGTH_M, 2.0);
+    const double expected = (gamma15 * obs.P[0] - obs.P[2]) / (gamma15 - 1.0);
+    EXPECT_NEAR(expected, corrected_pseudorange, 1.0e-6);
+}
+
+
+TEST(GpsTgdIscTest, L5DataAndPilotUseTheirOwnInterSignalCorrections)
+{
+    for (const int system : {SYS_GPS, SYS_QZS})
+        {
+            nav_t nav{};
+            eph_t eph{};
+            const int sat = satno(system, system == SYS_GPS ? 1 : 193);
+            set_gps_test_ephemeris(nav, eph, sat);
+            eph.isc[3] = 9.0e-9;
+            nav.lam[sat - 1][0] = L1_WAVELENGTH_M;
+            nav.lam[sat - 1][2] = L5_WAVELENGTH_M;
+            for (const int ionoopt : {IONOOPT_BRDC, IONOOPT_IFLC})
+                {
+                    obsd_t obs{};
+                    obs.sat = sat;
+                    obs.P[2] = 24000000.0;
+                    if (ionoopt == IONOOPT_IFLC)
+                        {
+                            obs.P[0] = 23999999.0;
+                            obs.code[0] = CODE_L1C;
+                        }
+                    prcopt_t options{};
+                    options.ionoopt = ionoopt;
+                    const double azel[2] = {0.0, 1.0};
+                    double variance = 0.0;
+                    double iono_scale = 0.0;
+                    obs.code[2] = CODE_L5I;
+                    const double data = prange(&obs, &nav, azel, 0, &options, &variance, &iono_scale);
+                    obs.code[2] = CODE_L5Q;
+                    const double pilot = prange(&obs, &nav, azel, 0, &options, &variance, &iono_scale);
+                    const double gamma = std::pow(L5_WAVELENGTH_M / L1_WAVELENGTH_M, 2.0);
+                    const double expected = SPEED_OF_LIGHT_M_S * (eph.isc[3] - eph.isc[2]) /
+                                            (ionoopt == IONOOPT_IFLC ? 1.0 - gamma : 1.0);
+                    EXPECT_NEAR(expected, pilot - data, 1e-7);
+                }
+        }
+}
+
+
+TEST(GpsTgdIscTest, HasBiasSelectionPrefersTheTrackedComponent)
+{
+    struct Case
+    {
+        char system;
+        const char* signal;
+        const char* data;
+        const char* pilot;
+    };
+    const Case cases[] = {
+        {'G', "L5", "L5 I", "L5 Q"},
+        {'E', "1B", "E1-B I/NAV OS", "E1-C"},
+        {'E', "5X", "E5a-I F/NAV OS", "E5a-Q"},
+        {'E', "7X", "E5b-I I/NAV OS", "E5b-Q"},
+        {'E', "E6", "E6-B C/NAV HAS", "E6-C"}};
+    for (const auto& test : cases)
+        {
+            SCOPED_TRACE(test.signal);
+            Gnss_Synchro measurement;
+            measurement.System = test.system;
+            std::copy_n(test.signal, 3, measurement.Signal);
+            measurement.PRN = 1;
+            measurement.Pseudorange_m = 22000000.0;
+            std::map<std::string, std::map<int, HAS_obs_corrections>> corrections;
+            corrections[test.data][1].code_bias_m = 1.0F;
+            corrections[test.pilot][1].code_bias_m = 2.0F;
+            corrections[test.data][1].code_bias_available = true;
+            corrections[test.pilot][1].code_bias_available = true;
+            corrections[test.data][1].phase_bias_cycle = 0.25F;
+            corrections[test.pilot][1].phase_bias_cycle = 0.5F;
+            obsd_t obs{};
+            measurement.tracking_component = Gnss_Synchro::TrackingComponent::Data;
+            insert_obs_to_rtklib(obs, measurement, corrections, 2200, 0);
+            EXPECT_DOUBLE_EQ(22000001.0, obs.P[0]);
+            EXPECT_DOUBLE_EQ(0.25, obs.L[0]);
+            measurement.tracking_component = Gnss_Synchro::TrackingComponent::Pilot;
+            insert_obs_to_rtklib(obs, measurement, corrections, 2200, 0);
+            EXPECT_DOUBLE_EQ(22000002.0, obs.P[0]);
+            EXPECT_DOUBLE_EQ(0.5, obs.L[0]);
+            // Only the other component of the same signal is broadcast (Galileo
+            // HAS sends pilot biases only): it is used instead of no bias at all
+            corrections.erase(test.pilot);
+            insert_obs_to_rtklib(obs, measurement, corrections, 2200, 0);
+            EXPECT_DOUBLE_EQ(22000001.0, obs.P[0]);
+            EXPECT_DOUBLE_EQ(0.25, obs.L[0]);
+            corrections.erase(test.data);
+            insert_obs_to_rtklib(obs, measurement, corrections, 2200, 0);
+            EXPECT_DOUBLE_EQ(measurement.Pseudorange_m, obs.P[0]);
+            EXPECT_DOUBLE_EQ(0.0, obs.L[0]);
+        }
 }

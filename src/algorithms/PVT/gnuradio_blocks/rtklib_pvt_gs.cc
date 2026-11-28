@@ -16,8 +16,9 @@
 
 #include "rtklib_pvt_gs.h"
 #include "Beidou_CNAV2.h"
+#include "GLONASS_L1_L2_CA.h"
+#include "GNSS_MATH_CONSTANTS.h"
 #include "Galileo_CNAV.h"
-#include "MATH_CONSTANTS.h"
 #include "an_packet_printer.h"
 #include "beidou_cnav1_ephemeris.h"
 #include "beidou_cnav1_iono.h"
@@ -87,12 +88,14 @@
 #include <pmt/pmt_sugar.h>              // for mp
 #include <algorithm>                    // for sort, unique
 #include <cerrno>                       // for errno
+#include <cmath>                        // for isfinite, round
 #include <cstring>                      // for strerror
 #include <exception>                    // for exception
 #include <fstream>                      // for ofstream
 #include <iomanip>                      // for put_time, setprecision
 #include <iostream>                     // for operator<<
 #include <iterator>                     // for make_move_iterator
+#include <limits>                       // for numeric_limits
 #include <locale>                       // for locale
 #include <sstream>                      // for ostringstream
 #include <stdexcept>                    // for length_error
@@ -133,6 +136,16 @@ namespace wht = std;
 
 namespace
 {
+// Carrier frequency of an observable in Hz, or 0.0 if unknown. GLONASS FDMA
+// signals have their own carrier per satellite: the frequency channel is the
+// one of the slot, as in the tracking blocks
+double carrier_frequency_hz(const Gnss_Synchro& observable)
+{
+    const int32_t freq_channel = (observable.System == 'R') ? glonass_freq_channel(observable.PRN) : 0;
+    return signal_carrier_frequency_hz(std::string(observable.Signal, 2), freq_channel);
+}
+
+
 /* console tag for the RTKLIB solution status; empty for single-point and
    no-solution so that the default output is unchanged */
 std::string solution_status_tag(int solution_status)
@@ -265,6 +278,9 @@ rtklib_pvt_gs::rtklib_pvt_gs(uint32_t nchannels,
       d_galileo_has_data_sptr_type_hash_code(typeid(std::shared_ptr<Galileo_HAS_data>).hash_code()),
       d_rinex_version(conf_.rinex_version),
       d_rx_time(0.0),
+      d_rx_clock_offset_t0_s(0.0),
+      d_rx_clock_offset_t1_s(0.0),
+      d_rinex_clock_offset_s(0.0),
       d_local_counter_ms(0ULL),
       d_timestamp_rx_clock_offset_correction_msg_ms(0LL),
       d_rinexobs_rate_ms(conf_.rinexobs_rate_ms),
@@ -296,15 +312,17 @@ rtklib_pvt_gs::rtklib_pvt_gs(uint32_t nchannels,
       d_flag_monitor_pvt_enabled(conf_.monitor_enabled),
       d_flag_monitor_ephemeris_enabled(conf_.monitor_ephemeris_enabled),
       d_show_local_time_zone(conf_.show_local_time_zone),
-      d_enable_rx_clock_correction(conf_.enable_rx_clock_correction || conf_.ntrip_client_enabled),
+      d_enable_rx_clock_correction(conf_.enable_rx_clock_correction || (conf_.ntrip_client_enabled && !conf_.ntrip_ssr_corrections)),
+      d_round_rx_clock_offset_to_ns(false),
       d_ntrip_client_enabled(conf_.ntrip_client_enabled),
+      d_ntrip_ssr_corrections(conf_.ntrip_ssr_corrections),
       d_an_printer_enabled(conf_.an_output_enabled),
       d_log_timetag(conf_.log_source_timetag),
       d_use_has_corrections(conf_.use_has_corrections),
       d_use_unhealthy_sats(conf_.use_unhealthy_sats),
       d_osnma_strict(conf_.osnma_strict)
 {
-    if (conf_.ntrip_client_enabled && !conf_.enable_rx_clock_correction)
+    if (conf_.ntrip_client_enabled && !conf_.ntrip_ssr_corrections && !conf_.enable_rx_clock_correction)
         {
             // do not override an explicit user setting silently: the timetag
             // processing path only runs when the clock correction is disabled
@@ -362,6 +380,7 @@ rtklib_pvt_gs::rtklib_pvt_gs(uint32_t nchannels,
 
     d_initial_carrier_phase_offset_estimation_rads = std::vector<double>(nchannels, 0.0);
     d_channel_initialized = std::vector<bool>(nchannels, false);
+    d_unknown_component_reported = std::vector<bool>(nchannels, false);
 
     std::string dump_ls_pvt_filename = conf_.dump_filename;
 
@@ -491,6 +510,14 @@ rtklib_pvt_gs::rtklib_pvt_gs(uint32_t nchannels,
                 {
                     d_rtcm_MT1045_rate_ms = bc::lcm(5000, d_output_rate_ms);  // default value if not set
                 }
+            if (rtcm_msg_rate_ms.find(1046) != rtcm_msg_rate_ms.end())
+                {
+                    d_rtcm_MT1046_rate_ms = rtcm_msg_rate_ms[1046];
+                }
+            else
+                {
+                    d_rtcm_MT1046_rate_ms = d_rtcm_MT1045_rate_ms;  // default value if not set
+                }
             if (rtcm_msg_rate_ms.find(1077) != rtcm_msg_rate_ms.end())  // whatever between 1071 and 1077
                 {
                     d_rtcm_MT1077_rate_ms = rtcm_msg_rate_ms[1077];
@@ -523,6 +550,7 @@ rtklib_pvt_gs::rtklib_pvt_gs(uint32_t nchannels,
         {
             d_rtcm_MT1019_rate_ms = 0;
             d_rtcm_MT1045_rate_ms = 0;
+            d_rtcm_MT1046_rate_ms = 0;
             d_rtcm_MT1020_rate_ms = 0;
             d_rtcm_MT1077_rate_ms = 0;
             d_rtcm_MT1087_rate_ms = 0;
@@ -536,6 +564,8 @@ rtklib_pvt_gs::rtklib_pvt_gs(uint32_t nchannels,
     if (d_rinex_output_enabled)
         {
             d_rp = std::make_unique<Rinex_Printer>(d_signal_enabled_flags, d_rinex_version, conf_.rinex_output_path, conf_.rinex_name, conf_.ref_gps_week);
+            d_rp->set_tracked_components(conf_.data_component_signals, conf_.pilot_component_signals);
+            d_round_rx_clock_offset_to_ns = d_enable_rx_clock_correction && d_rp->get_rinex_version() == 2;
         }
     else
         {
@@ -762,7 +792,16 @@ rtklib_pvt_gs::rtklib_pvt_gs(uint32_t nchannels,
 
 rtklib_pvt_gs::~rtklib_pvt_gs()
 {
-    apply_pending_navigation_clear();
+    try
+        {
+            // Apply a clear requested after the last work() call, so that the
+            // navigation data saved below reflects it
+            apply_pending_navigation_clear();
+        }
+    catch (const std::exception& e)
+        {
+            LOG(WARNING) << "Failed to apply a pending navigation data clear: " << e.what();
+        }
     DLOG(INFO) << "PVT block destructor called.";
     if (d_ntrip_client)
         {
@@ -2645,9 +2684,15 @@ void rtklib_pvt_gs::publish_latest_pvt()
 
 
 void rtklib_pvt_gs::apply_rx_clock_offset(std::map<int, Gnss_Synchro>& observables_map,
-    double rx_clock_offset_s)
+    double rx_clock_offset_s,
+    double rx_clock_drift_s_s)
 {
-    // apply corrections according to Rinex 3.04, Table 1: Observation Corrections for Receiver Clock Offset
+    // apply corrections according to RINEX 4.02, Table 5: Observation Corrections for Receiver Clock Offset.
+    // The Doppler correction removes the receiver clock drift. Its sign follows from the
+    // RINEX sign conventions (the phase changes with the pseudorange, and the Doppler is
+    // positive for approaching satellites, so Doppler = -d(phase)/dt) and from the RTKLIB
+    // Doppler model (-lambda * D = range rate + c * drift): Doppler(corr) = Doppler(r) + drift * freq.
+    // Table 5 of RINEX 4.02 prints a minus sign, which contradicts those conventions.
     std::map<int, Gnss_Synchro>::iterator observables_iter;
 
     for (observables_iter = observables_map.begin(); observables_iter != observables_map.end(); observables_iter++)
@@ -2655,10 +2700,11 @@ void rtklib_pvt_gs::apply_rx_clock_offset(std::map<int, Gnss_Synchro>& observabl
             // all observables in the map are valid
             observables_iter->second.RX_time -= rx_clock_offset_s;
             observables_iter->second.Pseudorange_m -= rx_clock_offset_s * SPEED_OF_LIGHT_M_S;
-            const auto it_freq_map = SIGNAL_FREQ_MAP.find(std::string(observables_iter->second.Signal, 2));
-            if (it_freq_map != SIGNAL_FREQ_MAP.cend())
+            const double carrier_freq_hz = carrier_frequency_hz(observables_iter->second);
+            if (carrier_freq_hz > 0.0)
                 {
-                    observables_iter->second.Carrier_phase_rads -= rx_clock_offset_s * it_freq_map->second * TWO_PI;
+                    observables_iter->second.Carrier_phase_rads -= rx_clock_offset_s * carrier_freq_hz * TWO_PI;
+                    observables_iter->second.Carrier_Doppler_hz += rx_clock_drift_s_s * carrier_freq_hz;
                 }
         }
 }
@@ -2723,6 +2769,24 @@ std::map<int, Gnss_Synchro> rtklib_pvt_gs::interpolate_observables(const std::ma
                               observables_map_t0.cbegin()->second.RX_time);
         }
 
+    // The corrected measurements are interpolated between two independently
+    // clock-corrected epochs. Interpolate their applied corrections as well.
+    d_rinex_clock_offset_s = d_rx_clock_offset_t0_s +
+                             (d_rx_clock_offset_t1_s - d_rx_clock_offset_t0_s) * time_factor;
+
+    // RINEX 2.11 reports the receiver clock offset in nanoseconds, and asks to
+    // round it to the nearest nanosecond before correcting the observables, so
+    // that the uncorrected ones can be reconstructed (section 5.5). The
+    // remainder, below 0.5 ns, is returned to the pseudoranges and the carrier
+    // phases. The epoch is left as is: it is written with a 100 ns resolution.
+    double clock_offset_remainder_s = 0.0;
+    if (d_round_rx_clock_offset_to_ns && std::isfinite(d_rinex_clock_offset_s))
+        {
+            const double rounded_clock_offset_s = std::round(d_rinex_clock_offset_s * 1.0e9) / 1.0e9;
+            clock_offset_remainder_s = d_rinex_clock_offset_s - rounded_clock_offset_s;
+            d_rinex_clock_offset_s = rounded_clock_offset_s;
+        }
+
     std::map<int, Gnss_Synchro>::const_iterator observables_iter;
     for (observables_iter = observables_map_t0.cbegin(); observables_iter != observables_map_t0.cend(); observables_iter++)
         {
@@ -2735,6 +2799,16 @@ std::map<int, Gnss_Synchro> rtklib_pvt_gs::interpolate_observables(const std::ma
                             Gnss_Synchro interpolated = interpolate_observable(observables_iter->second,
                                 observables_map_t1.at(observables_iter->first),
                                 time_factor, rx_time_s);
+                            if (clock_offset_remainder_s != 0.0)
+                                {
+                                    // same frequency as in apply_rx_clock_offset()
+                                    interpolated.Pseudorange_m += clock_offset_remainder_s * SPEED_OF_LIGHT_M_S;
+                                    const double carrier_freq_hz = carrier_frequency_hz(interpolated);
+                                    if (carrier_freq_hz > 0.0)
+                                        {
+                                            interpolated.Carrier_phase_rads += clock_offset_remainder_s * carrier_freq_hz * TWO_PI;
+                                        }
+                                }
                             // consume the slip flags latched from the epochs
                             // that streamed through t1 since the last output
                             auto& pending_slip = d_interp_pending_cycle_slip[observables_iter->first];
@@ -2772,15 +2846,20 @@ void rtklib_pvt_gs::initialize_and_apply_carrier_phase_offset()
             if (d_channel_initialized.at(observables_iter->second.Channel_ID) == false)
                 {
                     double wavelength_m = 1.0;
-                    const auto it_freq_map = SIGNAL_FREQ_MAP.find(std::string(observables_iter->second.Signal, 2));
-                    if (it_freq_map != SIGNAL_FREQ_MAP.cend())
+                    const double carrier_freq_hz = carrier_frequency_hz(observables_iter->second);
+                    if (carrier_freq_hz > 0.0)
                         {
-                            wavelength_m = SPEED_OF_LIGHT_M_S / it_freq_map->second;
+                            wavelength_m = SPEED_OF_LIGHT_M_S / carrier_freq_hz;
                         }
                     const double wrap_carrier_phase_rad = fmod(observables_iter->second.Carrier_phase_rads, TWO_PI);
                     d_initial_carrier_phase_offset_estimation_rads.at(observables_iter->second.Channel_ID) = TWO_PI * round(observables_iter->second.Pseudorange_m / wavelength_m) - observables_iter->second.Carrier_phase_rads + wrap_carrier_phase_rad;
                     d_channel_initialized.at(observables_iter->second.Channel_ID) = true;
                     DLOG(INFO) << "initialized carrier phase at channel " << observables_iter->second.Channel_ID;
+                    if (d_rtcm_printer)
+                        {
+                            // The carrier phase now has a new integer-cycle offset
+                            d_rtcm_printer->reset_lock_time(observables_iter->second);
+                        }
                 }
             // apply the carrier phase offset to this satellite
             observables_iter->second.Carrier_phase_rads = observables_iter->second.Carrier_phase_rads + d_initial_carrier_phase_offset_estimation_rads.at(observables_iter->second.Channel_ID);
@@ -2798,9 +2877,26 @@ void rtklib_pvt_gs::update_HAS_corrections()
 }
 
 
+void rtklib_pvt_gs::update_SSR_corrections()
+{
+    // deep-copy the snapshot only when the client's data changed
+    const uint64_t snapshot_generation = d_ntrip_client->snapshot_generation();
+    if (!d_fixed_base_snapshot || snapshot_generation != d_ntrip_snapshot_generation)
+        {
+            d_fixed_base_snapshot.reset(new Ntrip_Rtcm_Snapshot(d_ntrip_client->latest_snapshot()));
+            d_ntrip_snapshot_generation = snapshot_generation;
+        }
+    this->d_internal_pvt_solver->update_ssr_corrections(this->d_gnss_observables_map, *d_fixed_base_snapshot);
+    if (d_enable_rx_clock_correction == true)
+        {
+            this->d_user_pvt_solver->update_ssr_corrections(this->d_gnss_observables_map, *d_fixed_base_snapshot);
+        }
+}
+
+
 void rtklib_pvt_gs::report_fixed_base_status()
 {
-    if (!d_ntrip_client)
+    if (!d_ntrip_client || d_ntrip_ssr_corrections)
         {
             return;
         }
@@ -2845,7 +2941,6 @@ void rtklib_pvt_gs::report_fixed_base_status()
                          << " common satellites: "
                          << d_user_pvt_solver->get_fixed_base_common_satellites();
             break;
-        case Rtklib_Fixed_Base_Status::NOT_REQUESTED:
         default:
             break;
         }
@@ -3055,6 +3150,7 @@ int rtklib_pvt_gs::work(int noutput_items, gr_vector_const_void_star& input_item
             bool flag_write_RTCM_1019_output = false;
             bool flag_write_RTCM_1020_output = false;
             bool flag_write_RTCM_1045_output = false;
+            bool flag_write_RTCM_1046_output = false;
             bool flag_write_RTCM_MSM_output = false;
             bool flag_write_RINEX_obs_output = false;
             d_local_counter_ms += static_cast<uint64_t>(d_observable_interval_ms);
@@ -3078,8 +3174,11 @@ int rtklib_pvt_gs::work(int noutput_items, gr_vector_const_void_star& input_item
                         {
                             // QZSS L1 C/B is broadcast with a dedicated PRN (203-206), but the
                             // transmitting satellite is identified by the PRN of its nominal PNT
-                            // signals (RINEX 4.00, Table 6: QZSS PRN to RINEX Satellite Identifier)
-                            gnss_synchro.PRN = qzss_l1cb_prn_to_nominal_prn(gnss_synchro.PRN);
+                            // signals (RINEX 4.00, Table 6: QZSS PRN to RINEX Satellite Identifier).
+                            // The flag keeps the measurement apart from L1 C/A (RINEX code 1E)
+                            const uint32_t nominal_prn = qzss_l1cb_prn_to_nominal_prn(gnss_synchro.PRN);
+                            gnss_synchro.Flag_qzss_l1cb = nominal_prn != gnss_synchro.PRN;
+                            gnss_synchro.PRN = nominal_prn;
                         }
                     if (gnss_synchro.Flag_valid_pseudorange)
                         {
@@ -3167,6 +3266,14 @@ int rtklib_pvt_gs::work(int noutput_items, gr_vector_const_void_star& input_item
                                             store_valid_observable = true;
                                         }
                                 }
+                            else if (!d_osnma_strict &&
+                                     d_internal_pvt_solver->is_galileo_observable_valid_outside_pvt(gnss_synchro.PRN,
+                                         galileo_signal, galileo_observation_tow))
+                                {
+                                    // The solver ignores the E5 signal of the navigation service not
+                                    // selected for PVT, but its observables belong in RINEX and RTCM.
+                                    store_valid_observable = true;
+                                }
                             if (!d_osnma_strict && tmp_eph_iter_cnav != d_internal_pvt_solver->gps_cnav_ephemeris_map.cend())
                                 {
                                     const uint32_t prn_aux = tmp_eph_iter_cnav->second.PRN;
@@ -3233,6 +3340,15 @@ int rtklib_pvt_gs::work(int noutput_items, gr_vector_const_void_star& input_item
 
                             if (store_valid_observable)
                                 {
+                                    if (gnss_synchro.observation_code()[0] == '\0' && !d_unknown_component_reported[i])
+                                        {
+                                            // RINEX and RTCM cannot label this measurement, and RTKLIB gets CODE_NONE
+                                            d_unknown_component_reported[i] = true;
+                                            LOG(WARNING) << "Channel " << i << ": the tracking block does not report whether the "
+                                                         << gnss_synchro.System << " " << std::string(gnss_synchro.Signal, 2)
+                                                         << " measurements come from the data or the pilot component. "
+                                                         << "They are left out of the PVT solution and of the RINEX and RTCM outputs.";
+                                        }
                                     // store valid observables in a map.
                                     d_gnss_observables_map.insert(std::pair<int, Gnss_Synchro>(i, gnss_synchro));
                                 }
@@ -3295,6 +3411,11 @@ int rtklib_pvt_gs::work(int noutput_items, gr_vector_const_void_star& input_item
             if (d_use_has_corrections && !d_gnss_observables_map.empty())
                 {
                     this->update_HAS_corrections();
+                }
+            // SSR corrections of an NTRIP stream, in place of the Galileo HAS ones
+            if (d_ntrip_ssr_corrections && d_ntrip_client && !d_gnss_observables_map.empty())
+                {
+                    this->update_SSR_corrections();
                 }
 
             // ############ 2 COMPUTE THE PVT ################################
@@ -3378,7 +3499,12 @@ int rtklib_pvt_gs::work(int noutput_items, gr_vector_const_void_star& input_item
                                     if (d_enable_rx_clock_correction == true)
                                         {
                                             d_gnss_observables_map_t0 = d_gnss_observables_map_t1;
-                                            apply_rx_clock_offset(d_gnss_observables_map, Rx_clock_offset_s);
+                                            d_rx_clock_offset_t0_s = d_rx_clock_offset_t1_s;
+                                            // NaN (blank RINEX field) when the offset has no clock
+                                            // reference; it propagates through the interpolation
+                                            d_rx_clock_offset_t1_s = d_internal_pvt_solver->time_offset_referenced() ? Rx_clock_offset_s : std::numeric_limits<double>::quiet_NaN();
+                                            apply_rx_clock_offset(d_gnss_observables_map, Rx_clock_offset_s,
+                                                d_internal_pvt_solver->get_clock_drift_ppm() * 1e-6);
                                             d_gnss_observables_map_t1 = d_gnss_observables_map;
                                             // latch the slip flags of every epoch entering t1: with
                                             // output_rate_ms > observable_interval_ms most epochs are
@@ -3421,6 +3547,7 @@ int rtklib_pvt_gs::work(int noutput_items, gr_vector_const_void_star& input_item
                                         }
                                     else
                                         {
+                                            d_rinex_clock_offset_s = d_internal_pvt_solver->time_offset_referenced() ? Rx_clock_offset_s : std::numeric_limits<double>::quiet_NaN();
                                             d_rx_time = d_gnss_observables_map.begin()->second.RX_time;
                                             current_RX_time_ms = static_cast<uint32_t>(d_rx_time * 1000.0);
                                             if (current_RX_time_ms % d_output_rate_ms == 0)
@@ -3477,7 +3604,7 @@ int rtklib_pvt_gs::work(int noutput_items, gr_vector_const_void_star& input_item
                     if (flag_compute_pvt_output == true && d_enable_rx_clock_correction == true)
                         {
                             const Ntrip_Rtcm_Snapshot* fixed_base = nullptr;
-                            if (d_ntrip_client)
+                            if (d_ntrip_client && !d_ntrip_ssr_corrections)
                                 {
                                     /* deep-copy the snapshot only when the client's data
                                        actually changed; base epochs arrive at ~1 Hz while
@@ -3545,6 +3672,7 @@ int rtklib_pvt_gs::work(int noutput_items, gr_vector_const_void_star& input_item
                                     const bool rtcm_MT1019_enabled = d_rtcm_MT1019_rate_ms != 0;
                                     const bool rtcm_MT1020_enabled = d_rtcm_MT1020_rate_ms != 0;
                                     const bool rtcm_MT1045_enabled = d_rtcm_MT1045_rate_ms != 0;
+                                    const bool rtcm_MT1046_enabled = d_rtcm_MT1046_rate_ms != 0;
                                     const bool rtcm_MT1077_enabled = d_rtcm_MT1077_rate_ms != 0;
                                     const bool rtcm_MT1087_enabled = d_rtcm_MT1087_rate_ms != 0;
                                     const bool rtcm_MT1097_enabled = d_rtcm_MT1097_rate_ms != 0;
@@ -3576,6 +3704,13 @@ int rtklib_pvt_gs::work(int noutput_items, gr_vector_const_void_star& input_item
                                             if (current_RX_time_ms % d_rtcm_MT1045_rate_ms == 0)
                                                 {
                                                     flag_write_RTCM_1045_output = true;
+                                                }
+                                        }
+                                    if (rtcm_MT1046_enabled)
+                                        {
+                                            if (current_RX_time_ms % d_rtcm_MT1046_rate_ms == 0)
+                                                {
+                                                    flag_write_RTCM_1046_output = true;
                                                 }
                                         }
 
@@ -3682,7 +3817,8 @@ int rtklib_pvt_gs::work(int noutput_items, gr_vector_const_void_star& input_item
                                         }
                                     if (d_rinex_output_enabled)
                                         {
-                                            d_rp->print_rinex_annotation(d_user_pvt_solver.get(), d_gnss_observables_map, d_rx_time, flag_write_RINEX_obs_output);
+                                            d_rp->print_rinex_annotation(d_user_pvt_solver.get(), d_gnss_observables_map, d_rx_time, flag_write_RINEX_obs_output,
+                                                d_rinex_clock_offset_s, d_enable_rx_clock_correction && d_internal_pvt_solver->time_offset_referenceable());
                                         }
                                     if (d_rtcm_enabled)
                                         {
@@ -3693,6 +3829,7 @@ int rtklib_pvt_gs::work(int noutput_items, gr_vector_const_void_star& input_item
                                                 rtcm_MT1019_enabled,
                                                 rtcm_MT1020_enabled,
                                                 rtcm_MT1045_enabled,
+                                                rtcm_MT1046_enabled,
                                                 rtcm_MT1077_enabled,
                                                 rtcm_MT1087_enabled,
                                                 rtcm_MT1097_enabled,
@@ -3700,6 +3837,7 @@ int rtklib_pvt_gs::work(int noutput_items, gr_vector_const_void_star& input_item
                                                 flag_write_RTCM_1019_output,
                                                 flag_write_RTCM_1020_output,
                                                 flag_write_RTCM_1045_output,
+                                                flag_write_RTCM_1046_output,
                                                 d_enable_rx_clock_correction);
                                         }
                                 }

@@ -7,7 +7,7 @@
 ################################################################################
 # Project setup
 ################################################################################
-cmake_minimum_required(VERSION 2.8.12...4.4)
+cmake_minimum_required(VERSION 2.8.12...4.5)
 project(gnss-sdr CXX C)
 
 # In-tree build guard
@@ -404,7 +404,7 @@ set(GNSSSDR_ABSEIL_MIN_VERSION "20240116")
 ################################################################################
 # Versions to download and build (but not to install system-wide) if not found
 ################################################################################
-set(GNSSSDR_ARMADILLO_LOCAL_VERSION "15.6.x")
+set(GNSSSDR_ARMADILLO_LOCAL_VERSION "15.8.x")
 set(GNSSSDR_GFLAGS_LOCAL_VERSION "2.3.1")
 set(GNSSSDR_GLOG_LOCAL_VERSION "0.7.1")
 set(GNSSSDR_MATIO_LOCAL_VERSION "1.6.0")
@@ -1849,7 +1849,7 @@ if(NOT ARMADILLO_FOUND OR ENABLE_OWN_ARMADILLO)
     if("${GNSSSDR_ARMADILLO_LOCAL_VERSION}" MATCHES "12.8")
         ExternalProject_Add(armadillo-${armadillo_RELEASE}
             PREFIX ${GNSSSDR_BINARY_DIR}/armadillo-${armadillo_RELEASE}
-            GIT_REPOSITORY https://gitlab.com/conradsnicta/armadillo-code.git
+            GIT_REPOSITORY https://gitlab.com/armadillo-lib/armadillo-code
             GIT_TAG ${armadillo_BRANCH}
             UPDATE_COMMAND ""
             SOURCE_DIR ${GNSSSDR_BINARY_DIR}/thirdparty/armadillo/armadillo-${armadillo_RELEASE}
@@ -1868,7 +1868,7 @@ if(NOT ARMADILLO_FOUND OR ENABLE_OWN_ARMADILLO)
     else()
         ExternalProject_Add(armadillo-${armadillo_RELEASE}
             PREFIX ${GNSSSDR_BINARY_DIR}/armadillo-${armadillo_RELEASE}
-            GIT_REPOSITORY https://gitlab.com/conradsnicta/armadillo-code.git
+            GIT_REPOSITORY https://gitlab.com/armadillo-lib/armadillo-code
             GIT_TAG ${armadillo_BRANCH}
             UPDATE_COMMAND ""
             SOURCE_DIR ${GNSSSDR_BINARY_DIR}/thirdparty/armadillo/armadillo-${armadillo_RELEASE}
@@ -2735,6 +2735,11 @@ if(ENABLE_OPENCL)
     else()
         if(OPENCL_FOUND)
             message(STATUS "OpenCL has been found and will be used by some processing blocks")
+            if(OPENCL_HAS_CPP_BINDINGS)
+                message(STATUS " Using the OpenCL C++ bindings found at ${OPENCL_CPP_INCLUDE_DIR}/CL/opencl.hpp")
+            else()
+                message(STATUS " Using the bundled OpenCL C++ bindings (Khronos OpenCL-CLHPP v2026.05.29)")
+            endif()
             message(STATUS " You can disable OpenCL use by doing 'cmake -DENABLE_OPENCL=OFF ..'")
         endif()
     endif()

@@ -35,6 +35,7 @@
 #define GNSS_SDR_RTKLIB_PPP_H
 
 #include "rtklib.h"
+#include <vector>
 
 
 #define MIN_PPP(x, y) ((x) <= (y) ? (x) : (y))
@@ -70,6 +71,15 @@ const double VAR_GRA_PPP = std::pow(0.001, 2.0); /* init variance gradient (m^2)
 const double VAR_BIAS = std::pow(100.0, 2.0);    /* init variance phase-bias (m^2) */
 
 const double VAR_IONO_OFF = std::pow(10.0, 2.0); /* variance of iono-model-off */
+
+const double THRES_PHASE_CODE_JUMP = 0.0005 * SPEED_OF_LIGHT_M_S; /* jump between codes and phases taken as a step of the receiver clock (m) */
+
+/* estimation of the ionosphere (IONOOPT_EST), and receiver phase clocks */
+const double VAR_IONO_MODEL = std::pow(1.0, 2.0);   /* variance added to the one of the broadcast model at the start of a slant ionosphere state (m^2) */
+const double VAR_IFB = std::pow(10.0, 2.0);         /* init variance of a receiver code bias (m^2) */
+const double PRN_IFB = 1E-3;                        /* process noise of a receiver code bias (m/sqrt(s)) */
+const double VAR_PHASE_CLOCK = std::pow(10.0, 2.0); /* init variance of a receiver phase clock (m^2) */
+const double PRN_PHASE_CLOCK = 1.0;                 /* process noise of a receiver phase clock (m/sqrt(s)) */
 
 
 /* functions originally included in RTKLIB/src/ppp_ar.c v2.4.2*/
@@ -113,7 +123,13 @@ void testeclipse(const obsd_t *obs, int n, const nav_t *nav, double *rs);
 
 double varerr(int sat, int sys, double el, int type, const prcopt_t *opt);
 
+double varerr_slot(int sys, double el, int type, int f, const prcopt_t *opt);
+
 void initx(rtk_t *rtk, double xi, double var, int i);
+
+void ifmeas_slots(const obsd_t *obs, int *i, int *j);
+
+int ppp_phase_clock(const obsd_t *obs, const prcopt_t *opt);
 
 int ifmeas(const obsd_t *obs, const nav_t *nav, const double *azel,
     const prcopt_t *opt, const double *dantr, const double *dants,
@@ -131,7 +147,7 @@ int corrmeas(const obsd_t *obs, const nav_t *nav, const double *pos,
     const double *dantr, const double *dants, double phw,
     double *meas, double *var, int *brk);
 
-double gfmeas(const obsd_t *obs, const nav_t *nav);
+double gfmeas(const obsd_t *obs, const nav_t *nav, int i, int j);
 
 void udpos_ppp(rtk_t *rtk);
 
@@ -141,17 +157,43 @@ void udtrop_ppp(rtk_t *rtk);
 
 void detslp_ll(rtk_t *rtk, const obsd_t *obs, int n);
 
+double ppp_median(std::vector<double> values);
+
+double ppp_phase_code_jump(const std::vector<double> &differences);
+
 void detslp_gf(rtk_t *rtk, const obsd_t *obs, int n, const nav_t *nav);
 
 void udbias_ppp(rtk_t *rtk, const obsd_t *obs, int n, const nav_t *nav);
+
+double ppp_iono_factor(const nav_t *nav, int sat, int f);
+
+void detslp_gf_est(rtk_t *rtk, const obsd_t *obs, int n, const nav_t *nav);
+
+void udiono_ppp(rtk_t *rtk, const obsd_t *obs, int n, const nav_t *nav);
+
+void udifb_ppp(rtk_t *rtk, const obsd_t *obs, int n, const nav_t *nav);
+
+void udphaseclock_ppp(rtk_t *rtk, const obsd_t *obs, int n, const nav_t *nav);
+
+void udbias_est_ppp(rtk_t *rtk, const obsd_t *obs, int n, const nav_t *nav);
 
 void udstate_ppp(rtk_t *rtk, const obsd_t *obs, int n, const nav_t *nav);
 
 void satantpcv(const double *rs, const double *rr, const pcv_t *pcv, double *dant);
 
+void satantpco(const double *rs, const double *e, const double *rsun, const pcv_t *pcv,
+    const double *ref, double *dant);
+
 double prectrop(gtime_t time, const double *pos, const double *azel,
     const prcopt_t *opt, const double *x, double *dtdx,
     double *var);
+
+int ppp_clock_index(int sys, const prcopt_t *opt);
+
+int ppp_system_index(int sys);
+
+void ppp_common_innovations(const std::vector<double> &innovations, const std::vector<int> &row_group,
+    const std::vector<int> &row_type, const std::vector<int> &row_clock, std::vector<double> &common);
 
 int res_ppp(int iter, const obsd_t *obs, int n, const double *rs,
     const double *dts, const double *vare, const int *svh,

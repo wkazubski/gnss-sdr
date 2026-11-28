@@ -44,9 +44,11 @@
 #include <cstdint>  // for int32_t
 #include <cstdlib>  // for strtol, strtod
 #include <fstream>  // for fstream
-#include <map>      // for map
-#include <string>   // for string
-#include <vector>   // for vector
+#include <limits>
+#include <map>     // for map
+#include <set>     // for set
+#include <string>  // for string
+#include <vector>  // for vector
 
 
 /** \addtogroup PVT
@@ -100,17 +102,32 @@ public:
     ~Rinex_Printer() noexcept;
 
     /*!
+     * \brief Sets the signals (signal_flag) whose channels track the data
+     * component and those whose channels track the pilot one. The observation
+     * file header then declares only those observation types, plus any other
+     * found in the measurements when the header is written. Both components are
+     * declared by default, and for a signal that is in neither set.
+     */
+    void set_tracked_components(uint32_t data_signals, uint32_t pilot_signals);
+
+    /*!
      * \brief Print RINEX annotation. If it is the first annotation, it also
      * prints the RINEX headers for navigation and observation files. If it is
      * not the first annotation, it only annotates the observation, and updates
      * the navigation header if UTC data was not available when writing it for
      * the first time.
      *
+     * receiver_clock_offset_s is the estimated receiver clock offset in
+     * seconds. Set receiver_clock_offset_applied when that same offset was
+     * applied to the epoch, pseudoranges and carrier phases. A non-finite
+     * offset leaves the optional epoch field blank.
      */
     void print_rinex_annotation(const Rtklib_Solver* pvt_solver,
         const std::map<int, Gnss_Synchro>& gnss_observables_map,
         double rx_time,
-        bool flag_write_RINEX_obs_output);
+        bool flag_write_RINEX_obs_output,
+        double receiver_clock_offset_s = std::numeric_limits<double>::quiet_NaN(),
+        bool receiver_clock_offset_applied = false);
 
     /*!
      * \brief Print RINEX annotation for GPS NAV message
@@ -189,6 +206,16 @@ public:
         return obsfilename;
     }
 
+    /*!
+     * \brief Returns the RINEX version of the files (2 for 2.11, 3 for 3.02,
+     * 4 for 4.02). It is higher than the requested one when the enabled
+     * signals require it
+     */
+    inline int get_rinex_version() const
+    {
+        return d_version;
+    }
+
 
 private:
     // Not the best, but reorder params to select the correct constructor
@@ -204,7 +231,8 @@ private:
     void rinex_obs_header(std::fstream& out,
         const std::string& time_constellation,
         const boost::posix_time::ptime& system_time,
-        double seconds);
+        double seconds,
+        bool receiver_clock_offset_applied);
 
     /*
      * Generates the Navigation Data header
@@ -276,6 +304,8 @@ private:
 
     void update_obs_header(std::fstream& out, const std::string& leap_second_line) const;
 
+    void add_measured_components(const std::map<int, Gnss_Synchro>& gnss_observables_map);
+
     const std::map<std::string, std::string> observationType;  // PSEUDORANGE, CARRIER_PHASE, DOPPLER, SIGNAL_STRENGTH
     const std::map<std::string, std::string> observationCode;  // GNSS observation descriptors
 
@@ -283,6 +313,10 @@ private:
 
     const int d_version;                // RINEX version (2 for 2.11, 3 for 3.02, 4 for 4.02)
     const std::string d_stringVersion;  // RINEX version (2.11, 3.02 or 4.02)
+
+    std::set<std::string> d_undeclared_codes_reported;  // observation codes left out of the file, already logged
+    uint32_t d_data_component_signals;                  // signals whose data component gets observation types
+    uint32_t d_pilot_component_signals;                 // signals whose pilot component gets observation types
 
     std::string d_last_gps_lnav_iono_signature;
     std::string d_last_gps_lnav_sto_signature;
