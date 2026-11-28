@@ -22,13 +22,13 @@
 #include "Beidou_B1I.h"
 #include "Beidou_B2a.h"
 #include "Beidou_B3I.h"
+#include "GNSS_MATH_CONSTANTS.h"
 #include "GPS_L1_CA.h"
 #include "GPS_L2C.h"
 #include "GPS_L5.h"
 #include "Galileo_E1.h"
 #include "Galileo_E5a.h"
 #include "Galileo_E5b.h"
-#include "MATH_CONSTANTS.h"
 #include "beidou_b1i_signal_replica.h"
 #include "beidou_b2a_signal_replica.h"
 #include "beidou_b3i_signal_replica.h"
@@ -1075,6 +1075,9 @@ bool kf_tracking::acquire_secondary()
 
     if (abs(corr_value) == static_cast<int32_t>(d_secondary_code_length))
         {
+            // a positive correlation means prompts with the sign opposite to the
+            // secondary code chips, so the wiped-off pilot comes out negative
+            d_pilot_inverted_at_secondary_lock = (corr_value > 0);
             return true;
         }
 
@@ -1197,7 +1200,16 @@ void kf_tracking::run_Kf()
     else
         {
             // Secondary code acquired. No symbols transition should be present in the signal
-            d_carr_phase_error_disc_hz = pll_four_quadrant_atan(d_P_accu) / TWO_PI;
+            if (d_trk_parameters.keep_phase_at_secondary_lock && d_pilot_inverted_at_secondary_lock)
+                {
+                    // the wiped-off pilot comes out negative at the phase the Costas loop
+                    // held; take it with that sign instead of pulling the carrier half a cycle
+                    d_carr_phase_error_disc_hz = pll_four_quadrant_atan(-d_P_accu) / TWO_PI;
+                }
+            else
+                {
+                    d_carr_phase_error_disc_hz = pll_four_quadrant_atan(d_P_accu) / TWO_PI;
+                }
         }
 
     // Code discriminator
@@ -2004,9 +2016,13 @@ int kf_tracking::process_input(int noutput_items __attribute__((unused)), gr_vec
                 save_correlation_results();
                 // run_Kf();
                 update_tracking_vars();  // ?
-                if (d_current_data_symbol == 0)
+                // dump_every_code_period also logs the code periods inside a symbol
+                if (d_current_data_symbol == 0 || d_trk_parameters.dump_every_code_period)
                     {
                         log_data();
+                    }
+                if (d_current_data_symbol == 0)
+                    {
                         // ########### Output the tracking results to Telemetry block ##########
                         // Fill the acquisition data
                         current_synchro_data = *d_acquisition_gnss_synchro;
@@ -2054,10 +2070,14 @@ int kf_tracking::process_input(int noutput_items __attribute__((unused)), gr_vec
                         run_Kf();
                         update_tracking_vars();
                         check_carrier_phase_coherent_initialization();
+                        // enable write dump file this cycle (valid DLL/PLL cycle);
+                        // dump_every_code_period also logs the code periods inside a symbol
+                        if (d_current_data_symbol == 0 || d_trk_parameters.dump_every_code_period)
+                            {
+                                log_data();
+                            }
                         if (d_current_data_symbol == 0)
                             {
-                                // enable write dump file this cycle (valid DLL/PLL cycle)
-                                log_data();
                                 // ########### Output the tracking results to Telemetry block ##########
                                 // Fill the acquisition data
                                 current_synchro_data = *d_acquisition_gnss_synchro;
@@ -2104,6 +2124,7 @@ int kf_tracking::process_input(int noutput_items __attribute__((unused)), gr_vec
             current_synchro_data.Flag_carrier_phase_continuous = !d_carrier_phase_discontinuity;
             d_carrier_phase_discontinuity = false;
             d_det.record_output(this->nitems_written(0), current_synchro_data.Tracking_sample_counter);
+            current_synchro_data.tracking_component = d_trk_parameters.track_pilot ? Gnss_Synchro::TrackingComponent::Pilot : Gnss_Synchro::TrackingComponent::Data;
             *out[0] = std::move(current_synchro_data);
             return 1;
         }

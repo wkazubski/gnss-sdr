@@ -16,7 +16,7 @@ All notable changes to GNSS-SDR will be documented in this file.
 
 ### Improvements in Accuracy:
 
-- Fixed a double frequency-band scaling of the broadcast ionospheric delay, for
+- Fixed a double frequency-band scaling of the broadcast ionospheric delay for
   single-band measurements outside the L1/E1 band in the single-point solution
   (GPS L2C or L5, QZSS L5, Galileo E5a or E5b, GLONASS L2). The factor
   `(f_L1/f_band)^2` was applied twice, so L2C and L5 corrections were
@@ -25,6 +25,76 @@ All notable changes to GNSS-SDR will be documented in this file.
 - Fixed the Galileo E5b BGD scaling and the ionospheric scaling of E5b
   measurements in GPS L5 + Galileo E5b receivers, where the factors were
   referenced to the E5a wavelength held in the first slot instead of to E1.
+- Fixed the half-cycle ambiguity of the carrier phase measurements for BeiDou
+  B1I and B3I and GLONASS L1 and L2 C/A signals, which their telemetry decoders
+  left unresolved.
+- Fixed the half-cycle ambiguity of the carrier phase measurements for the
+  BeiDou B2a signal, which its telemetry decoder left unresolved.
+- Fixed the half-cycle ambiguity of the carrier phase measurements for GPS L2C
+  and for GPS and QZSS L5 tracked on the data component, which the CNAV
+  telemetry decoder resolved wrongly for some satellites.
+- Improved the application of Galileo HAS corrections in the PVT
+  (`PVT.use_has_corrections=true`). A satellite is corrected only with orbit,
+  clock and code bias corrections of the same set and within their validity,
+  from the first position fixes, and without gaps when the corrections or the
+  broadcast ephemeris are updated. A solution is reported as PPP only if all its
+  satellites use precise orbits and clocks, such as HAS corrections, and the PPP
+  modes now also work without GPS satellites. In those modes, the satellites
+  with HAS corrections are weighted by the accuracy of the corrected orbits and
+  clocks, so the carrier phase measurements drive the solution. The corrected
+  satellites are reported in the PVT dump (`has_corrected_sats`) and in the PVT
+  monitor (`has_corrected`). Also fixed the RTCM SSR messages generated from
+  HAS, and the RINEX output of receivers with E6 as their only Galileo signal.
+- Fixed `PVT.positioning_mode=PPP_Static` staying tens of meters off for minutes
+  after a start with few satellites in poor geometry. The innovation test
+  (`PVT.threshold_reject_innovation`) now leaves out the offset common to the
+  satellites of a receiver clock, and keeps the satellites that agree with the
+  single point solution, so it no longer rejects the satellites that correct the
+  position.
+- Fixed the PPP positioning modes degrading by meters with front ends whose
+  carrier phases are not coherent with the code phases, or among frequency
+  bands. With `PVT.iono_model=Iono-Free-LC`, the cycle slips of Galileo
+  satellites in the second band of the combination were also missed.
+- Added antenna models to the PPP positioning modes. `PVT.antex_file` sets an
+  ANTEX file (version 1.4 or 2.0) with the calibrations of the satellite
+  antennas: the measurements of GPS and Galileo satellites are then referred to
+  the phase center of the signals in use, which differs from the one of the
+  broadcast orbits and of the Galileo HAS corrections. ANTEX 2.0 identifies the
+  satellites by their SVN, so it also needs the IGS satellite metadata file
+  (`PVT.satellite_metadata_file`). `PVT.antenna_type` selects the calibration of
+  the receiver antenna in that ANTEX file, or in the one set by
+  `PVT.receiver_antex_file`, and `PVT.antenna_delta_east_m`,
+  `PVT.antenna_delta_north_m` and `PVT.antenna_delta_up_m` set the position of
+  its reference point with respect to the marker.
+- Added SSR corrections received from an NTRIP caster to the PPP positioning
+  modes. With `PVT.ntrip_client_enabled=true` and
+  `PVT.positioning_mode=PPP_Static` or `PPP_Kinematic`, the orbit, clock and
+  code bias corrections of GPS and Galileo, in the RTCM SSR (messages 1057 to
+  1062 and 1240 to 1245) or IGS SSR (message 4076) formats, are applied to the
+  broadcast ephemeris in the same way as the Galileo HAS ones, which they
+  replace. `PVT.ssr_reference_point` sets the point of the satellite that the
+  corrected orbits refer to, for the antenna models. Orbit, clock, and code
+  biases must share the same SSR issue number and each pass
+  `PVT.ntrip_max_correction_age_s`; stale or mismatched code biases cause the
+  satellite to use its broadcast orbit, clock, and group delays instead.
+- Added an uncombined model to the PPP positioning modes, selected by
+  `PVT.iono_model=Estimate_STEC`, which until now left the ionosphere
+  uncorrected there. The filter estimates the slant ionospheric delay of each
+  satellite and a carrier phase ambiguity for each of its signals, so the
+  satellites with one, two or three signals all take part in the solution, and
+  the carrier phases of the bands of the front end need not be coherent.
+  `PVT.sigma_iono` sets the process noise of those delays (0.1 m/sqrt(s) by
+  default in this model). Geometry-free cycle-slip detection also covers a
+  satellite alone in its constellation or frequency pair, and resets both
+  candidate ambiguities when a returning band lacks a previous measurement to
+  identify which band slipped.
+- Fixed the GLONASS L1 and L2 C/A carrier phase and Doppler measurements when
+  the receiver clock correction is applied
+  (`PVT.enable_rx_clock_correction=true`), and the GLONASS pseudoranges when the
+  carrier smoothing is enabled (`Observables.enable_carrier_smoothing=true`).
+  Both used the center frequency of the band instead of the frequency channel of
+  each satellite. The carrier phases are now also aligned with their
+  pseudoranges, as the RTCM MSM messages require.
 
 ### Improvements in Availability:
 
@@ -52,6 +122,16 @@ All notable changes to GNSS-SDR will be documented in this file.
   code with the CL slots zeroed, the same replica that tracking already uses,
   instead of holding each CM chip across the CL slot. The CL half of the signal
   no longer adds noise to the correlation.
+- Fixed the preamble search of the GPS CNAV message decoder used by the GPS L2C
+  and L5 telemetry decoders, which could miss the first message after the start
+  of tracking. Contributed by @BenGant.
+- The GPS CNAV message decoder now follows a half-cycle slip of the carrier
+  tracking loop at the next message. Before, it decoded no more messages, and
+  the GPS L2C or L5 satellite was dropped one minute later.
+- Fixed the tracking of the data component (`track_pilot=false`) of GPS L5,
+  Galileo E5a and E5b, and QZSS L5 signals, which did not remove the secondary
+  code from the symbols delivered to the telemetry decoder. This weakened them,
+  and left the Galileo E5b carrier phase half a cycle off.
 
 ### Improvements in Efficiency:
 
@@ -91,6 +171,10 @@ All notable changes to GNSS-SDR will be documented in this file.
   one item for complex streams, or fewer than the 20 samples of a 5-byte IFEN
   chunk), it produced nothing and GNU Radio polled it again only after 250 ms,
   which could stall a file replay for seconds.
+- `GPS_L1_CA_PCPS_OpenCl_Acquisition` now searches the Doppler bins in batches
+  on the GPU, with batched FFTs and the search of the maximum done on the
+  device, instead of one bin at a time with a blocking read of the whole
+  correlation for each.
 
 ### Improvements in Interoperability:
 
@@ -102,10 +186,10 @@ All notable changes to GNSS-SDR will be documented in this file.
   TMBOC(6,1,4/33) pilot waveform (`Acquisition_1S.tmboc`, `Tracking_1S.tmboc`,
   default `false`). When a satellite is tracked on both L1 C/A and L1C,
   positioning uses L1 C/A. RINEX observation files contain
-  `C1L`/`L1L`/`D1L`/`S1L` observables, and RINEX 4.02 navigation files contain
-  CNV2 records. A sample configuration file is provided at
-  `conf/File_input/GPS/gnss-sdr_GPS_L1C_file.conf`. Based on initial work by
-  @tatjam.
+  `C1S`/`L1S`/`D1S`/`S1S` data or `C1L`/`L1L`/`D1L`/`S1L` pilot observables, and
+  RINEX 4.02 navigation files contain CNV2 records. A sample configuration file
+  is provided at `conf/File_input/GPS/gnss-sdr_GPS_L1C_file.conf`. Based on
+  initial work by @tatjam.
 - Fixed `Labsat_Signal_Source` for LabSat 4 (`.LS4`) recordings whose RF
   channels have different bandwidths (different `BW_DIV` values). Hardened the
   parsing of LabSat 4 (`.LS4`) `.ini` files. The source now exits with a
@@ -114,6 +198,76 @@ All notable changes to GNSS-SDR will be documented in this file.
   channel lacks a valid `BUF_SIZE_x` (which, with 12-bit quantization, must be a
   multiple of 24 bytes). Also, `seconds_to_skip` no longer lands in the middle
   of a frame when channels have bandwidth dividers that are not powers of two.
+- Fixed the missing Galileo E5a observables in RINEX observation files and RTCM
+  MSM messages when E5a and E5b are both enabled. The PVT solution uses E5b and
+  I/NAV in that configuration, but since v0.0.22 the E5a observables were
+  dropped from those outputs as well, leaving the `C5X`/`L5X`/`D5X`/`S5X` RINEX
+  fields blank. They are now reported once the satellite's F/NAV ephemeris
+  reports E5a as healthy. The PVT solution does not change.
+- Fixed the fine pseudorange, phase-range and phase-range-rate fields of RTCM
+  MSM messages (DF400, DF401, DF404, DF405 and DF406). They were computed from a
+  rough range and rate rounded from each signal's own measurement, instead of
+  those of its satellite (DF397 to DF399). When a satellite had more than one
+  signal, decoders occasionally got the other signals 292.77 m (one rough-range
+  step) or 1 m/s off. In addition, the phase-range was moved to within one cycle
+  of the rough range at every epoch, so its integer ambiguity changed from epoch
+  to epoch and MSM carrier phases were unusable for RTK. The phase-range now
+  keeps its continuity, and is marked as invalid if it is more than 1171 m away
+  from the rough range.
+- RTCM lock time indicators (DF013, DF019, DF043 and DF049 in MT1001 to MT1004
+  and MT1009 to MT1012, DF402 and DF407 in MSM messages) are now kept per
+  signal, and restart after a cycle slip or a half-cycle slip, and whenever the
+  receiver realigns a carrier phase with its pseudorange after a loss of lock.
+  Before, the signals of a satellite in the same band group shared one lock time
+  (GPS L2C with L5, Galileo E5a with E5b), and lock times never restarted, so
+  rovers could not detect cycle slips from them.
+- Carrier phases are now aligned to the reference signal of the RINEX phase
+  alignment: those measured on the pilot component of GPS L5, Galileo E5a and
+  E5b, BeiDou B1C and B2a, and QZSS L5 signals to their data component, GPS L1C
+  to L1 C/A, and GPS L2C to L2 P(Y). They were a quarter of a cycle off.
+- RINEX, RTCM MSM, RTKLIB, and Monitor outputs now identify the effective data
+  or pilot tracking component instead of inferring it from the channel routing
+  label. RINEX declares the data or pilot columns of each signal as configured
+  with `Tracking_XX.track_pilot`, writes the phase-alignment records that
+  version 3.02 requires, and promotes BeiDou B1C/B2a selections to 4.02, where
+  QZSS L1 C/B is reported as `1E`. RTCM cell masks, splitting, and lock
+  histories distinguish both components. GPS L5/L1C and BeiDou B2a inter-signal
+  corrections follow the reported component.
+- Added the RTCM message type 1046 (Galileo I/NAV ephemeris). Receivers tracking
+  only Galileo E1 or E5b sent Galileo observations without their ephemerides.
+  The message rate is set with `PVT.rtcm_MT1046_rate_ms`, which defaults to the
+  value of `PVT.rtcm_MT1045_rate_ms`.
+- Fixed the TCP/IP server of RTCM messages (`PVT.flag_rtcm_server=true`), which
+  since v0.0.19 delivered repeated ephemeris messages and no observation
+  messages to its clients.
+- RINEX observation files now report the receiver clock offset estimate in the
+  epoch records, and the `RCV CLOCK OFFS APPL` header record states whether it
+  was applied (`PVT.enable_rx_clock_correction=true`). The offset refers to the
+  time system of the file (GPS, Galileo, or QZSS time), and it is left blank in
+  epochs without satellites of that system and in GLONASS-only and BeiDou-only
+  receivers. In receivers with GPS and Galileo, the receiver clock offset, and
+  its correction if enabled, now refers to GPS time instead of including the
+  Galileo-GPS inter-system offset. With RINEX 2.11 output, the applied offset is
+  rounded to the nearest nanosecond, the resolution of that format.
+- Fixed the epoch records of RINEX 2.11 observation files
+  (`PVT.rinex_version=2`), which since v0.0.21 were written with the RINEX 3
+  record identifier and a four-digit year. Epochs with more than 12 satellites
+  now use continuation lines.
+
+### Improvements in Maintainability:
+
+- Replaced the bundled OpenCL 1.2 C++ bindings (`cl.hpp`, deprecated by Khronos)
+  with the current Khronos OpenCL C++ bindings (`CL/opencl.hpp`, from
+  OpenCL-CLHPP v2026.05.29). A system-wide `CL/opencl.hpp` is used if found, and
+  the bundled copy otherwise.
+- Added a CI job that builds the CUDA processing blocks and runs their unit
+  tests on a simulated GPU. Contributed by @saqibkh.
+
+### Improvements in Portability:
+
+- Fixed the CUDA build (`-DENABLE_CUDA=ON`) from a source tree stored in a
+  case-insensitive filesystem. The header `MATH_CONSTANTS.h`, which shadowed
+  CUDA's `math_constants.h`, has been renamed to `GNSS_MATH_CONSTANTS.h`.
 
 ### Improvements in Reliability:
 
@@ -146,6 +300,12 @@ All notable changes to GNSS-SDR will be documented in this file.
   `Tracking_XX.max_carrier_lock_fail` was set above 300000 or 200000,
   respectively, so a false lock that the carrier lock test did not drop kept its
   channel until the end of the run.
+- Fixed `TelemetryDecoder_XX.dump_crc_stats=true` in the GPS L2C and L5
+  telemetry decoders, which never counted a failed CRC check.
+- Fixed a crash of the PVT block when more than 64 satellites were available in
+  one epoch. The solution now uses the first 64 and a warning is logged.
+- Fixed the RTK solution, which ignored base station observations when rover and
+  base observations added up to more than 64.
 
 ### Improvements in Reproducibility:
 
@@ -212,11 +372,41 @@ All notable changes to GNSS-SDR will be documented in this file.
   nothing for `SignalSource.shm_stall_timeout_s` seconds (default 5, 0 waits
   forever) and, with `SignalSource.shm_stop_on_buffer_overflow=true`, when it
   reports a buffer overflow. Linux only. Contributed by @joebre.
+- `EVK1029_Signal_Source` now skips the 16 KiB metadata header that
+  EVK1029_CtrlApp writes at the start of every recording, instead of decoding it
+  as samples. `SignalSource.seconds_to_skip` counts from the end of the header.
 - The accumulated carrier phase is now stored as a `double` in the tracking
   dumps (binary and `.mat`) of all tracking implementations, instead of a
   `float` whose resolution drops to 0.0625 rad at 10^6 rad. Each binary record
   is now 4 bytes longer, and the MATLAB and Python readers in `utils/` are
   updated accordingly.
+- `PVT.iono_model=Iono-Free-LC` now falls back to the `Broadcast` model, and
+  logs a warning, when no enabled constellation provides the two frequency bands
+  the combination needs. Examples are Galileo E5a + E5b without E1, or any
+  single-band receiver. Before, every satellite was left out of the solution, so
+  the receiver computed no position and wrote no RINEX files. When only some
+  constellations provide a band pair, the log names those whose satellites are
+  left out of the solution.
+- Added the option to write the receiver's GNU Radio flow graph to a file in
+  Graphviz DOT format. Set `GNSS-SDR.dump_flowgraph=true` and, optionally,
+  `GNSS-SDR.flowgraph_dump_filename` (default `flowgraph.dot`). Contributed by
+  @edmondj.
+- Added a script at `utils/scripts/download-antenna-files.sh` that downloads the
+  latest antenna calibration (ANTEX) and satellite metadata (SINEX) files
+  published by the International GNSS Service and the European GNSS Service
+  Centre, for the antenna models of the PPP positioning modes.
+- A new tracking parameter `Tracking_XX.keep_phase_at_secondary_lock` (default
+  `false`) applies to signals tracked on a pilot with a secondary code. When set
+  to `true`, the carrier keeps the phase that it had when the secondary code was
+  acquired, instead of moving by half a cycle to the polarity of the pilot, and
+  the half-cycle ambiguity is left to the telemetry decoder, as for signals
+  without a pilot. The parameter is ignored for BeiDou B1C.
+- A new tracking parameter `Tracking_XX.dump_every_code_period` (default
+  `false`) makes the tracking dump (`Tracking_XX.dump=true`) keep one record per
+  code period once the channel has reached symbol synchronization, instead of
+  one record per symbol. This stores the prompt correlator output of the code
+  periods inside a symbol (for instance, each of the 20 periods of a GPS L1 C/A
+  bit). The record layout does not change.
 
 See the definitions of concepts and metrics at
 https://gnss-sdr.org/design-forces/

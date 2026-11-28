@@ -55,7 +55,7 @@ boost::posix_time::ptime gps_time_to_ptime(int32_t gps_week, double tow_s)
 }
 
 
-bool get_lock_time_index(const Gnss_Synchro& gnss_synchro, std::size_t& lock_time_index)
+bool is_supported_lock_time_prn(const Gnss_Synchro& gnss_synchro)
 {
     if ((gnss_synchro.PRN < 1U) || (gnss_synchro.PRN > rtcm_max_lock_time_prn))
         {
@@ -63,8 +63,13 @@ bool get_lock_time_index(const Gnss_Synchro& gnss_synchro, std::size_t& lock_tim
                          << " is outside the supported range 1.." << rtcm_max_lock_time_prn;
             return false;
         }
-    lock_time_index = static_cast<std::size_t>(gnss_synchro.PRN - 1U);
     return true;
+}
+
+
+std::tuple<char, uint32_t, std::string> lock_time_key(const Gnss_Synchro& gnss_synchro)
+{
+    return std::make_tuple(gnss_synchro.System, gnss_synchro.PRN, std::string(gnss_synchro.Signal, 2) + std::to_string(static_cast<unsigned int>(gnss_synchro.tracking_component)));
 }
 
 
@@ -97,20 +102,144 @@ struct MsmSignalSpec
     double frequency_hz;
     double glonass_frequency_step_hz;
     uint32_t rtcm_signal_id;
+    uint32_t pilot_rtcm_signal_id;
     char system;
 };
 
 
 const MsmSignalSpec msm_signal_specs[] = {
-    {"1C", GPS_L1_FREQ_HZ, 0.0, 2, 'G'},
-    {"2S", GPS_L2_FREQ_HZ, 0.0, 15, 'G'},
-    {"L5", GPS_L5_FREQ_HZ, 0.0, 24, 'G'},
-    {"1B", GALILEO_E1_FREQ_HZ, 0.0, 4, 'E'},
-    {"7X", GALILEO_E5B_FREQ_HZ, 0.0, 16, 'E'},
-    {"5X", GALILEO_E5A_FREQ_HZ, 0.0, 24, 'E'},
-    {"1G", GLONASS_L1_CA_FREQ_HZ, GLONASS_L1_CA_DFREQ_HZ, 2, 'R'},
-    {"2G", GLONASS_L2_CA_FREQ_HZ, GLONASS_L2_CA_DFREQ_HZ, 8, 'R'},
+    {"1C", GPS_L1_FREQ_HZ, 0.0, 2, 2, 'G'},
+    {"2S", GPS_L2_FREQ_HZ, 0.0, 15, 15, 'G'},
+    {"L5", GPS_L5_FREQ_HZ, 0.0, 22, 23, 'G'},
+    {"1B", GALILEO_E1_FREQ_HZ, 0.0, 4, 2, 'E'},
+    {"7X", GALILEO_E5B_FREQ_HZ, 0.0, 14, 15, 'E'},
+    {"5X", GALILEO_E5A_FREQ_HZ, 0.0, 22, 23, 'E'},
+    {"1G", GLONASS_L1_CA_FREQ_HZ, GLONASS_L1_CA_DFREQ_HZ, 2, 2, 'R'},
+    {"2G", GLONASS_L2_CA_FREQ_HZ, GLONASS_L2_CA_DFREQ_HZ, 8, 8, 'R'},
 };
+
+
+// Corrections of one satellite of a HAS MT1, as written to the SSR messages
+struct Ssr_Satellite_Correction
+{
+    int prn{};
+    uint16_t iod{};
+    float radial_m{};
+    float along_track_m{};
+    float cross_track_m{};
+    float clock_c0_m{};
+};
+
+constexpr size_t ssr_max_satellites = 63;  // 6-bit number of satellites (IDF010, DF387)
+
+
+// The SSR messages cover GPS and Galileo, the systems HAS corrects
+std::string ssr_system_name(const Galileo_HAS_data& has_data, uint8_t nsys)
+{
+    const std::vector<std::string> systems = has_data.get_systems_string();
+    if (nsys >= systems.size() || (systems[nsys] != "GPS" && systems[nsys] != "Galileo"))
+        {
+            return {};
+        }
+    return systems[nsys];
+}
+
+
+// Orbit corrections of the satellites of a system, without those flagged as
+// not available. HAS SIS ICD 1.0 Eq. 22 adds them to the broadcast position,
+// while the RTCM and IGS SSR formats subtract them (X_orbit = X_broadcast - dX),
+// so their sign is inverted.
+std::vector<Ssr_Satellite_Correction> ssr_orbit_corrections(const Galileo_HAS_data& has_data, uint8_t nsys)
+{
+    std::vector<Ssr_Satellite_Correction> corrections;
+    if (!has_data.header.orbit_correction_flag || ssr_system_name(has_data, nsys).empty())
+        {
+            return corrections;
+        }
+    const std::vector<int> prns = has_data.get_PRNs_in_mask(nsys);
+    const std::vector<uint16_t> iods = has_data.get_gnss_iod(nsys);
+    const std::vector<float> radial_m = has_data.get_delta_radial_m(nsys);
+    const std::vector<float> in_track_m = has_data.get_delta_in_track_m(nsys);
+    const std::vector<float> cross_track_m = has_data.get_delta_cross_track_m(nsys);
+    for (size_t i = 0; i < prns.size() && i < iods.size() && i < radial_m.size() && i < in_track_m.size() && i < cross_track_m.size(); i++)
+        {
+            if (Galileo_HAS_data::is_orbit_radial_unavailable(radial_m[i]) ||
+                Galileo_HAS_data::is_orbit_along_cross_unavailable(in_track_m[i]) ||
+                Galileo_HAS_data::is_orbit_along_cross_unavailable(cross_track_m[i]))
+                {
+                    continue;
+                }
+            if (corrections.size() == ssr_max_satellites)
+                {
+                    break;
+                }
+            Ssr_Satellite_Correction correction;
+            correction.prn = prns[i];
+            correction.iod = iods[i];
+            correction.radial_m = -radial_m[i];
+            correction.along_track_m = -in_track_m[i];
+            correction.cross_track_m = -cross_track_m[i];
+            corrections.push_back(correction);
+        }
+    return corrections;
+}
+
+
+// Clock corrections (full set or subset) of the satellites of a system,
+// multiplied by their Delta Clock Multiplier, without those flagged as not
+// available or not to be used: these SSR messages cannot flag a satellite as
+// not to be used, so it is left out. HAS SIS ICD 1.0 Eq. 23 and the SSR
+// formats both add the clock correction to the broadcast clock.
+std::vector<Ssr_Satellite_Correction> ssr_clock_corrections(const Galileo_HAS_data& has_data, uint8_t nsys, bool use_clock_subset)
+{
+    std::vector<Ssr_Satellite_Correction> corrections;
+    const bool has_clock_corrections = use_clock_subset ? has_data.header.clock_subset_flag : has_data.header.clock_fullset_flag;
+    const std::string system = ssr_system_name(has_data, nsys);
+    if (!has_clock_corrections || system.empty())
+        {
+            return corrections;
+        }
+    const std::vector<int> prns = use_clock_subset ? has_data.get_PRNs_in_submask(nsys) : has_data.get_PRNs_in_mask(nsys);
+    const size_t num_values = use_clock_subset ? has_data.get_delta_clock_subset_correction_m(nsys).size() : has_data.get_delta_clock_correction_m(nsys).size();
+    for (size_t i = 0; i < prns.size() && i < num_values; i++)
+        {
+            const float clock_c0_m = use_clock_subset ? has_data.get_clock_subset_correction_mult_m(system, prns[i])
+                                                      : has_data.get_clock_correction_mult_m(system, prns[i]);
+            if (Galileo_HAS_data::is_clock_unavailable(clock_c0_m) || Galileo_HAS_data::is_clock_do_not_use(clock_c0_m))
+                {
+                    continue;
+                }
+            if (corrections.size() == ssr_max_satellites)
+                {
+                    break;
+                }
+            Ssr_Satellite_Correction correction;
+            correction.prn = prns[i];
+            correction.clock_c0_m = clock_c0_m;
+            corrections.push_back(correction);
+        }
+    return corrections;
+}
+
+
+// Satellites of a system with both valid orbit and full-set clock corrections
+std::vector<Ssr_Satellite_Correction> ssr_combined_corrections(const Galileo_HAS_data& has_data, uint8_t nsys)
+{
+    std::vector<Ssr_Satellite_Correction> corrections = ssr_orbit_corrections(has_data, nsys);
+    const std::vector<Ssr_Satellite_Correction> clocks = ssr_clock_corrections(has_data, nsys, false);
+    std::vector<Ssr_Satellite_Correction> combined;
+    for (auto& correction : corrections)
+        {
+            const auto clock_it = std::find_if(clocks.cbegin(), clocks.cend(),
+                [&correction](const Ssr_Satellite_Correction& clock) { return clock.prn == correction.prn; });
+            if (clock_it != clocks.cend())
+                {
+                    correction.clock_c0_m = clock_it->clock_c0_m;
+                    combined.push_back(correction);
+                }
+        }
+    return combined;
+}
 }  // namespace
 
 
@@ -2378,6 +2507,235 @@ int32_t Rtcm::read_MT1045(const std::string& message, Galileo_Ephemeris& gal_eph
 }
 
 
+// ********************************************************
+//
+//   MESSAGE TYPE 1046 (GALILEO I/NAV EPHEMERIS)
+//
+// ********************************************************
+
+std::string Rtcm::print_MT1046(const Galileo_Ephemeris& gal_eph)
+{
+    if (gal_eph.nav_message_type == Galileo_Nav_Message_Type::FNAV)
+        {
+            LOG(WARNING) << "RTCM MT1046 requires a Galileo I/NAV ephemeris";
+            return {};
+        }
+
+    const uint32_t msg_number = 1046;
+
+    Rtcm::set_DF002(msg_number);
+    Rtcm::set_DF252(gal_eph);
+    Rtcm::set_DF289(gal_eph);
+    Rtcm::set_DF290(gal_eph);
+    Rtcm::set_DF291(gal_eph);  // DF286, the SISA index for E1/E5b, has the format of DF291
+    Rtcm::set_DF292(gal_eph);
+    Rtcm::set_DF293(gal_eph);
+    Rtcm::set_DF294(gal_eph);
+    Rtcm::set_DF295(gal_eph);
+    Rtcm::set_DF296(gal_eph);
+    Rtcm::set_DF297(gal_eph);
+    Rtcm::set_DF298(gal_eph);
+    Rtcm::set_DF299(gal_eph);
+    Rtcm::set_DF300(gal_eph);
+    Rtcm::set_DF301(gal_eph);
+    Rtcm::set_DF302(gal_eph);
+    Rtcm::set_DF303(gal_eph);
+    Rtcm::set_DF304(gal_eph);
+    Rtcm::set_DF305(gal_eph);
+    Rtcm::set_DF306(gal_eph);
+    Rtcm::set_DF307(gal_eph);
+    Rtcm::set_DF308(gal_eph);
+    Rtcm::set_DF309(gal_eph);
+    Rtcm::set_DF310(gal_eph);
+    Rtcm::set_DF311(gal_eph);
+    Rtcm::set_DF312(gal_eph);
+    Rtcm::set_DF313(gal_eph);
+    Rtcm::set_DF316(gal_eph);
+    Rtcm::set_DF317(gal_eph);
+    Rtcm::set_DF287(gal_eph);
+    Rtcm::set_DF288(gal_eph);
+    const uint32_t two_zero = 0;
+    const auto DF001_ = std::bitset<2>(two_zero);
+
+    const std::string data = DF002.to_string() +
+                             DF252.to_string() +
+                             DF289.to_string() +
+                             DF290.to_string() +
+                             DF291.to_string() +
+                             DF292.to_string() +
+                             DF293.to_string() +
+                             DF294.to_string() +
+                             DF295.to_string() +
+                             DF296.to_string() +
+                             DF297.to_string() +
+                             DF298.to_string() +
+                             DF299.to_string() +
+                             DF300.to_string() +
+                             DF301.to_string() +
+                             DF302.to_string() +
+                             DF303.to_string() +
+                             DF304.to_string() +
+                             DF305.to_string() +
+                             DF306.to_string() +
+                             DF307.to_string() +
+                             DF308.to_string() +
+                             DF309.to_string() +
+                             DF310.to_string() +
+                             DF311.to_string() +
+                             DF312.to_string() +
+                             DF313.to_string() +
+                             DF316.to_string() +
+                             DF317.to_string() +
+                             DF287.to_string() +
+                             DF288.to_string() +
+                             DF001_.to_string();
+
+    if (data.length() != 504)
+        {
+            LOG(WARNING) << "Bad-formatted RTCM MT1046 (504 bits expected, found " << data.length() << ")";
+            return {};
+        }
+
+    std::string msg = build_message(data);
+    if (server_is_running)
+        {
+            rtcm_message_queue->push(msg);
+        }
+    return msg;
+}
+
+
+int32_t Rtcm::read_MT1046(const std::string& message, Galileo_Ephemeris& gal_eph) const
+{
+    // Convert message to binary
+    const std::string message_bin = Rtcm::binary_data_to_bin(message);
+
+    if (!Rtcm::check_CRC(message))
+        {
+            LOG(WARNING) << " Bad CRC detected in RTCM message MT1046";
+            return 1;
+        }
+
+    const uint32_t preamble_length = 8;
+    const uint32_t reserved_field_length = 6;
+    uint32_t index = preamble_length + reserved_field_length;
+
+    const uint32_t read_message_length = Rtcm::bin_to_uint(message_bin.substr(index, 10));
+    index += 10;
+
+    if (read_message_length != 63)
+        {
+            LOG(WARNING) << " Invalid MT1046 payload length (63 bytes expected, " << read_message_length << " received)";
+            return 1;
+        }
+
+    // Check than the message number is correct
+    const uint32_t read_msg_number = Rtcm::bin_to_uint(message_bin.substr(index, 12));
+    index += 12;
+
+    if (1046 != read_msg_number)
+        {
+            LOG(WARNING) << " This is not a MT1046 message";
+            return 1;
+        }
+
+    // Fill Galileo Ephemeris with message data content
+    gal_eph.nav_message_type = Galileo_Nav_Message_Type::INAV;
+    gal_eph.PRN = Rtcm::bin_to_uint(message_bin.substr(index, 6));
+    index += 6;
+
+    gal_eph.WN = Rtcm::bin_to_uint(message_bin.substr(index, 12));
+    index += 12;
+
+    const auto iod_nav = static_cast<int32_t>(Rtcm::bin_to_uint(message_bin.substr(index, 10)));
+    gal_eph.IOD_nav = iod_nav;
+    gal_eph.IOD_ephemeris = iod_nav;
+    index += 10;
+
+    gal_eph.SISA = Rtcm::bin_to_uint(message_bin.substr(index, 8));
+    index += 8;
+
+    gal_eph.idot = static_cast<double>(Rtcm::bin_to_int(message_bin.substr(index, 14))) * I_DOT_2_LSB;
+    index += 14;
+
+    gal_eph.toc = static_cast<double>(Rtcm::bin_to_uint(message_bin.substr(index, 14))) * T0C_4_LSB;
+    index += 14;
+
+    gal_eph.af2 = static_cast<double>(Rtcm::bin_to_int(message_bin.substr(index, 6))) * AF2_4_LSB;
+    index += 6;
+
+    gal_eph.af1 = static_cast<double>(Rtcm::bin_to_int(message_bin.substr(index, 21))) * AF1_4_LSB;
+    index += 21;
+
+    gal_eph.af0 = static_cast<double>(Rtcm::bin_to_int(message_bin.substr(index, 31))) * AF0_4_LSB;
+    index += 31;
+
+    gal_eph.Crs = static_cast<double>(Rtcm::bin_to_int(message_bin.substr(index, 16))) * C_RS_3_LSB;
+    index += 16;
+
+    gal_eph.delta_n = static_cast<double>(Rtcm::bin_to_int(message_bin.substr(index, 16))) * DELTA_N_3_LSB;
+    index += 16;
+
+    gal_eph.M_0 = static_cast<double>(Rtcm::bin_to_int(message_bin.substr(index, 32))) * M0_1_LSB;
+    index += 32;
+
+    gal_eph.Cuc = static_cast<double>(Rtcm::bin_to_int(message_bin.substr(index, 16))) * C_UC_3_LSB;
+    index += 16;
+
+    gal_eph.ecc = static_cast<double>(Rtcm::bin_to_uint(message_bin.substr(index, 32))) * E_1_LSB;
+    index += 32;
+
+    gal_eph.Cus = static_cast<double>(Rtcm::bin_to_int(message_bin.substr(index, 16))) * C_US_3_LSB;
+    index += 16;
+
+    gal_eph.sqrtA = static_cast<double>(Rtcm::bin_to_uint(message_bin.substr(index, 32))) * A_1_LSB_GAL;
+    index += 32;
+
+    gal_eph.toe = static_cast<double>(Rtcm::bin_to_uint(message_bin.substr(index, 14))) * T0E_1_LSB;
+    index += 14;
+
+    gal_eph.Cic = static_cast<double>(Rtcm::bin_to_int(message_bin.substr(index, 16))) * C_IC_4_LSB;
+    index += 16;
+
+    gal_eph.OMEGA_0 = static_cast<double>(Rtcm::bin_to_int(message_bin.substr(index, 32))) * OMEGA_0_2_LSB;
+    index += 32;
+
+    gal_eph.Cis = static_cast<double>(Rtcm::bin_to_int(message_bin.substr(index, 16))) * C_IS_4_LSB;
+    index += 16;
+
+    gal_eph.i_0 = static_cast<double>(Rtcm::bin_to_int(message_bin.substr(index, 32))) * I_0_2_LSB;
+    index += 32;
+
+    gal_eph.Crc = static_cast<double>(Rtcm::bin_to_int(message_bin.substr(index, 16))) * C_RC_3_LSB;
+    index += 16;
+
+    gal_eph.omega = static_cast<double>(Rtcm::bin_to_int(message_bin.substr(index, 32))) * OMEGA_2_LSB;
+    index += 32;
+
+    gal_eph.OMEGAdot = static_cast<double>(Rtcm::bin_to_int(message_bin.substr(index, 24))) * OMEGA_DOT_3_LSB;
+    index += 24;
+
+    gal_eph.BGD_E1E5a = static_cast<double>(Rtcm::bin_to_int(message_bin.substr(index, 10))) * BGD_E1_E5A_5_LSB;
+    index += 10;
+
+    gal_eph.BGD_E1E5b = static_cast<double>(Rtcm::bin_to_int(message_bin.substr(index, 10))) * BGD_E1_E5B_5_LSB;
+    index += 10;
+
+    gal_eph.E5b_HS = Rtcm::bin_to_uint(message_bin.substr(index, 2));
+    index += 2;
+
+    gal_eph.E5b_DVS = static_cast<bool>(Rtcm::bin_to_uint(message_bin.substr(index, 1)));
+    index += 1;
+
+    gal_eph.E1B_HS = Rtcm::bin_to_uint(message_bin.substr(index, 2));
+    index += 2;
+
+    gal_eph.E1B_DVS = static_cast<bool>(Rtcm::bin_to_uint(message_bin.substr(index, 1)));
+
+    return 0;
+}
+
+
 // **********************************************************************************************
 //
 //   MESSAGE TYPE MSM1 (COMPACT observables)
@@ -2583,35 +2941,9 @@ std::string Rtcm::get_MSM_1_content_sat_data(const std::map<int32_t, Gnss_Synchr
 {
     std::string sat_data;
 
-    Rtcm::set_DF394(observables);
-    const uint32_t num_satellites = DF394.count();
-    const uint32_t numobs = observables.size();
-
-    auto observables_vector = std::vector<std::pair<int32_t, Gnss_Synchro>>();
-
-    observables_vector.reserve(numobs);
-    std::map<int32_t, Gnss_Synchro>::const_iterator gnss_synchro_iter;
-    auto pos = std::vector<uint32_t>();
-    pos.reserve(numobs);
-    std::vector<uint32_t>::iterator it;
-
-    for (gnss_synchro_iter = observables.cbegin();
-        gnss_synchro_iter != observables.cend();
-        gnss_synchro_iter++)
+    for (const auto& satellite_reference : get_msm_satellite_references(observables))
         {
-            it = std::find(pos.begin(), pos.end(), 65 - gnss_synchro_iter->second.PRN);
-            if (it == pos.end())
-                {
-                    pos.push_back(65 - gnss_synchro_iter->second.PRN);
-                    observables_vector.emplace_back(*gnss_synchro_iter);
-                }
-        }
-
-    const std::vector<std::pair<int32_t, Gnss_Synchro>> ordered_by_PRN_pos = Rtcm::sort_by_PRN_mask(observables_vector);
-
-    for (uint32_t nsat = 0; nsat < num_satellites; nsat++)
-        {
-            Rtcm::set_DF398(ordered_by_PRN_pos.at(nsat).second);
+            Rtcm::set_DF398(satellite_reference.second);
             sat_data += DF398.to_string();
         }
 
@@ -2623,11 +2955,11 @@ std::string Rtcm::get_MSM_1_content_signal_data(const std::map<int32_t, Gnss_Syn
 {
     std::string signal_data;
     const std::vector<std::pair<int32_t, Gnss_Synchro>> ordered_cells = get_ordered_msm_signal_cells(observables);
-    const uint32_t Ncells = ordered_cells.size();
+    const std::map<uint32_t, Gnss_Synchro> satellite_references = get_msm_satellite_references(observables);
 
-    for (uint32_t cell = 0; cell < Ncells; cell++)
+    for (const auto& cell : ordered_cells)
         {
-            Rtcm::set_DF400(ordered_cells.at(cell).second);
+            Rtcm::set_DF400(cell.second, satellite_references.at(cell.second.PRN));
             signal_data += DF400.to_string();
         }
 
@@ -2697,11 +3029,13 @@ std::string Rtcm::get_MSM_2_content_signal_data(const Gps_Ephemeris& ephNAV,
     std::string third_data_type;
 
     const std::vector<std::pair<int32_t, Gnss_Synchro>> ordered_cells = get_ordered_msm_signal_cells(observables);
+    const std::map<uint32_t, Gnss_Synchro> satellite_references = get_msm_satellite_references(observables);
     const uint32_t Ncells = ordered_cells.size();
 
     for (uint32_t cell = 0; cell < Ncells; cell++)
         {
-            Rtcm::set_DF401(ordered_cells.at(cell).second);
+            const Gnss_Synchro& satellite_reference = satellite_references.at(ordered_cells.at(cell).second.PRN);
+            Rtcm::set_DF401(ordered_cells.at(cell).second, satellite_reference);
             Rtcm::set_DF402(ephNAV, ephCNAV, ephFNAV, ephGNAV, obs_time, ordered_cells.at(cell).second);
             Rtcm::set_DF420(ordered_cells.at(cell).second);
             first_data_type += DF401.to_string();
@@ -2777,12 +3111,14 @@ std::string Rtcm::get_MSM_3_content_signal_data(const Gps_Ephemeris& ephNAV,
     std::string fourth_data_type;
 
     const std::vector<std::pair<int32_t, Gnss_Synchro>> ordered_cells = get_ordered_msm_signal_cells(observables);
+    const std::map<uint32_t, Gnss_Synchro> satellite_references = get_msm_satellite_references(observables);
     const uint32_t Ncells = ordered_cells.size();
 
     for (uint32_t cell = 0; cell < Ncells; cell++)
         {
-            Rtcm::set_DF400(ordered_cells.at(cell).second);
-            Rtcm::set_DF401(ordered_cells.at(cell).second);
+            const Gnss_Synchro& satellite_reference = satellite_references.at(ordered_cells.at(cell).second.PRN);
+            Rtcm::set_DF400(ordered_cells.at(cell).second, satellite_reference);
+            Rtcm::set_DF401(ordered_cells.at(cell).second, satellite_reference);
             Rtcm::set_DF402(ephNAV, ephCNAV, ephFNAV, ephGNAV, obs_time, ordered_cells.at(cell).second);
             Rtcm::set_DF420(ordered_cells.at(cell).second);
             first_data_type += DF400.to_string();
@@ -2851,35 +3187,10 @@ std::string Rtcm::get_MSM_4_content_sat_data(const std::map<int32_t, Gnss_Synchr
     std::string first_data_type;
     std::string second_data_type;
 
-    Rtcm::set_DF394(observables);
-    const uint32_t num_satellites = DF394.count();
-    const uint32_t numobs = observables.size();
-
-    auto observables_vector = std::vector<std::pair<int32_t, Gnss_Synchro>>();
-    observables_vector.reserve(numobs);
-    std::map<int32_t, Gnss_Synchro>::const_iterator gnss_synchro_iter;
-    auto pos = std::vector<uint32_t>();
-    pos.reserve(numobs);
-    std::vector<uint32_t>::iterator it;
-
-    for (gnss_synchro_iter = observables.cbegin();
-        gnss_synchro_iter != observables.cend();
-        gnss_synchro_iter++)
+    for (const auto& satellite_reference : get_msm_satellite_references(observables))
         {
-            it = std::find(pos.begin(), pos.end(), 65 - gnss_synchro_iter->second.PRN);
-            if (it == pos.end())
-                {
-                    pos.push_back(65 - gnss_synchro_iter->second.PRN);
-                    observables_vector.emplace_back(*gnss_synchro_iter);
-                }
-        }
-
-    const std::vector<std::pair<int32_t, Gnss_Synchro>> ordered_by_PRN_pos = Rtcm::sort_by_PRN_mask(observables_vector);
-
-    for (uint32_t nsat = 0; nsat < num_satellites; nsat++)
-        {
-            Rtcm::set_DF397(ordered_by_PRN_pos.at(nsat).second);
-            Rtcm::set_DF398(ordered_by_PRN_pos.at(nsat).second);
+            Rtcm::set_DF397(satellite_reference.second);
+            Rtcm::set_DF398(satellite_reference.second);
             first_data_type += DF397.to_string();
             second_data_type += DF398.to_string();
         }
@@ -2903,12 +3214,14 @@ std::string Rtcm::get_MSM_4_content_signal_data(const Gps_Ephemeris& ephNAV,
     std::string fifth_data_type;
 
     const std::vector<std::pair<int32_t, Gnss_Synchro>> ordered_cells = get_ordered_msm_signal_cells(observables);
+    const std::map<uint32_t, Gnss_Synchro> satellite_references = get_msm_satellite_references(observables);
     const uint32_t Ncells = ordered_cells.size();
 
     for (uint32_t cell = 0; cell < Ncells; cell++)
         {
-            Rtcm::set_DF400(ordered_cells.at(cell).second);
-            Rtcm::set_DF401(ordered_cells.at(cell).second);
+            const Gnss_Synchro& satellite_reference = satellite_references.at(ordered_cells.at(cell).second.PRN);
+            Rtcm::set_DF400(ordered_cells.at(cell).second, satellite_reference);
+            Rtcm::set_DF401(ordered_cells.at(cell).second, satellite_reference);
             Rtcm::set_DF402(ephNAV, ephCNAV, ephFNAV, ephGNAV, obs_time, ordered_cells.at(cell).second);
             Rtcm::set_DF420(ordered_cells.at(cell).second);
             Rtcm::set_DF403(ordered_cells.at(cell).second);
@@ -2981,37 +3294,12 @@ std::string Rtcm::get_MSM_5_content_sat_data(const std::map<int32_t, Gnss_Synchr
     std::string third_data_type;
     std::string fourth_data_type;
 
-    Rtcm::set_DF394(observables);
-    const uint32_t num_satellites = DF394.count();
-    const uint32_t numobs = observables.size();
-
-    auto observables_vector = std::vector<std::pair<int32_t, Gnss_Synchro>>();
-    observables_vector.reserve(numobs);
-    std::map<int32_t, Gnss_Synchro>::const_iterator gnss_synchro_iter;
-    auto pos = std::vector<uint32_t>();
-    pos.reserve(numobs);
-    std::vector<uint32_t>::iterator it;
-
-    for (gnss_synchro_iter = observables.cbegin();
-        gnss_synchro_iter != observables.cend();
-        gnss_synchro_iter++)
+    for (const auto& satellite_reference : get_msm_satellite_references(observables))
         {
-            it = std::find(pos.begin(), pos.end(), 65 - gnss_synchro_iter->second.PRN);
-            if (it == pos.end())
-                {
-                    pos.push_back(65 - gnss_synchro_iter->second.PRN);
-                    observables_vector.emplace_back(*gnss_synchro_iter);
-                }
-        }
-
-    const std::vector<std::pair<int32_t, Gnss_Synchro>> ordered_by_PRN_pos = Rtcm::sort_by_PRN_mask(observables_vector);
-
-    for (uint32_t nsat = 0; nsat < num_satellites; nsat++)
-        {
-            Rtcm::set_DF397(ordered_by_PRN_pos.at(nsat).second);
-            Rtcm::set_DF398(ordered_by_PRN_pos.at(nsat).second);
-            Rtcm::set_DF399(ordered_by_PRN_pos.at(nsat).second);
-            const std::bitset<4> extended_satellite_info = get_msm_extended_satellite_info(ordered_by_PRN_pos.at(nsat).second);
+            Rtcm::set_DF397(satellite_reference.second);
+            Rtcm::set_DF398(satellite_reference.second);
+            Rtcm::set_DF399(satellite_reference.second);
+            const std::bitset<4> extended_satellite_info = get_msm_extended_satellite_info(satellite_reference.second);
             first_data_type += DF397.to_string();
             second_data_type += extended_satellite_info.to_string();
             third_data_type += DF398.to_string();
@@ -3038,16 +3326,18 @@ std::string Rtcm::get_MSM_5_content_signal_data(const Gps_Ephemeris& ephNAV,
     std::string sixth_data_type;
 
     const std::vector<std::pair<int32_t, Gnss_Synchro>> ordered_cells = get_ordered_msm_signal_cells(observables);
+    const std::map<uint32_t, Gnss_Synchro> satellite_references = get_msm_satellite_references(observables);
     const uint32_t Ncells = ordered_cells.size();
 
     for (uint32_t cell = 0; cell < Ncells; cell++)
         {
-            Rtcm::set_DF400(ordered_cells.at(cell).second);
-            Rtcm::set_DF401(ordered_cells.at(cell).second);
+            const Gnss_Synchro& satellite_reference = satellite_references.at(ordered_cells.at(cell).second.PRN);
+            Rtcm::set_DF400(ordered_cells.at(cell).second, satellite_reference);
+            Rtcm::set_DF401(ordered_cells.at(cell).second, satellite_reference);
             Rtcm::set_DF402(ephNAV, ephCNAV, ephFNAV, ephGNAV, obs_time, ordered_cells.at(cell).second);
             Rtcm::set_DF420(ordered_cells.at(cell).second);
             Rtcm::set_DF403(ordered_cells.at(cell).second);
-            Rtcm::set_DF404(ordered_cells.at(cell).second);
+            Rtcm::set_DF404(ordered_cells.at(cell).second, satellite_reference);
             first_data_type += DF400.to_string();
             second_data_type += DF401.to_string();
             third_data_type += DF402.to_string();
@@ -3125,12 +3415,14 @@ std::string Rtcm::get_MSM_6_content_signal_data(const Gps_Ephemeris& ephNAV,
     std::string fifth_data_type;
 
     const std::vector<std::pair<int32_t, Gnss_Synchro>> ordered_cells = get_ordered_msm_signal_cells(observables);
+    const std::map<uint32_t, Gnss_Synchro> satellite_references = get_msm_satellite_references(observables);
     const uint32_t Ncells = ordered_cells.size();
 
     for (uint32_t cell = 0; cell < Ncells; cell++)
         {
-            Rtcm::set_DF405(ordered_cells.at(cell).second);
-            Rtcm::set_DF406(ordered_cells.at(cell).second);
+            const Gnss_Synchro& satellite_reference = satellite_references.at(ordered_cells.at(cell).second.PRN);
+            Rtcm::set_DF405(ordered_cells.at(cell).second, satellite_reference);
+            Rtcm::set_DF406(ordered_cells.at(cell).second, satellite_reference);
             Rtcm::set_DF407(ephNAV, ephCNAV, ephFNAV, ephGNAV, obs_time, ordered_cells.at(cell).second);
             Rtcm::set_DF420(ordered_cells.at(cell).second);
             Rtcm::set_DF408(ordered_cells.at(cell).second);
@@ -3211,16 +3503,18 @@ std::string Rtcm::get_MSM_7_content_signal_data(const Gps_Ephemeris& ephNAV,
     std::string sixth_data_type;
 
     const std::vector<std::pair<int32_t, Gnss_Synchro>> ordered_cells = get_ordered_msm_signal_cells(observables);
+    const std::map<uint32_t, Gnss_Synchro> satellite_references = get_msm_satellite_references(observables);
     const uint32_t Ncells = ordered_cells.size();
 
     for (uint32_t cell = 0; cell < Ncells; cell++)
         {
-            Rtcm::set_DF405(ordered_cells.at(cell).second);
-            Rtcm::set_DF406(ordered_cells.at(cell).second);
+            const Gnss_Synchro& satellite_reference = satellite_references.at(ordered_cells.at(cell).second.PRN);
+            Rtcm::set_DF405(ordered_cells.at(cell).second, satellite_reference);
+            Rtcm::set_DF406(ordered_cells.at(cell).second, satellite_reference);
             Rtcm::set_DF407(ephNAV, ephCNAV, ephFNAV, ephGNAV, obs_time, ordered_cells.at(cell).second);
             Rtcm::set_DF420(ordered_cells.at(cell).second);
             Rtcm::set_DF408(ordered_cells.at(cell).second);
-            Rtcm::set_DF404(ordered_cells.at(cell).second);
+            Rtcm::set_DF404(ordered_cells.at(cell).second, satellite_reference);
             first_data_type += DF405.to_string();
             second_data_type += DF406.to_string();
             third_data_type += DF407.to_string();
@@ -3401,7 +3695,8 @@ std::string Rtcm::get_MT1057_header(const Galileo_HAS_data& has_data, uint8_t ns
 {
     std::string header;
 
-    const uint32_t tow = has_data.tow;
+    // SSR Epoch Time: reference time of the corrections, HAS SIS ICD 1.0 Section 7.7
+    const uint32_t tow = has_data.get_time_of_message_s();
     const uint16_t ssr_provider_id = 0;
     const uint8_t ssr_solution_id = 0;
     const uint8_t iod_ssr = Rtcm::get_iod_ssr(has_data.header.iod_set_id);
@@ -3433,20 +3728,13 @@ std::string Rtcm::get_MT1057_content_sat(const Galileo_HAS_data& has_data, uint8
 {
     std::string content;
 
-    const std::vector<int> prn = has_data.get_PRNs_in_mask(nsys_index);
-    const std::vector<uint16_t> gnss_iod = has_data.get_gnss_iod(nsys_index);
-    const std::vector<float> delta_orbit_radial_m = has_data.get_delta_radial_m(nsys_index);
-    const std::vector<float> delta_orbit_in_track_m = has_data.get_delta_in_track_m(nsys_index);
-    const std::vector<float> delta_orbit_cross_track_m = has_data.get_delta_cross_track_m(nsys_index);
-
-    const uint8_t num_sats_in_this_system = Rtcm::get_MT1057_satellite_count(has_data, nsys_index);
-    for (uint8_t sat = 0; sat < num_sats_in_this_system; sat++)
+    for (const auto& correction : ssr_orbit_corrections(has_data, nsys_index))
         {
-            Rtcm::set_IDF011(static_cast<uint8_t>(prn[sat]));
-            Rtcm::set_IDF012(Rtcm::get_gnss_iod_lsb(gnss_iod[sat]));
-            Rtcm::set_IDF013(delta_orbit_radial_m[sat]);
-            Rtcm::set_IDF014(delta_orbit_in_track_m[sat]);
-            Rtcm::set_IDF015(delta_orbit_cross_track_m[sat]);
+            Rtcm::set_IDF011(static_cast<uint8_t>(correction.prn));
+            Rtcm::set_IDF012(Rtcm::get_gnss_iod_lsb(correction.iod));
+            Rtcm::set_IDF013(correction.radial_m);
+            Rtcm::set_IDF014(correction.along_track_m);
+            Rtcm::set_IDF015(correction.cross_track_m);
             Rtcm::set_IDF016(0.0);  // dot_orbit_delta_radial_m_s
             Rtcm::set_IDF017(0.0);  // dot_orbit_delta_in_track_m_s
             Rtcm::set_IDF018(0.0);  // dot_orbit_delta_cross_track_m_s
@@ -3464,7 +3752,8 @@ std::string Rtcm::get_MT1058_header(const Galileo_HAS_data& has_data, uint8_t ns
 {
     std::string header;
 
-    const uint32_t tow = has_data.tow;
+    // SSR Epoch Time: reference time of the corrections, HAS SIS ICD 1.0 Section 7.7
+    const uint32_t tow = has_data.get_time_of_message_s();
     const uint16_t ssr_provider_id = 0;
     const uint8_t ssr_solution_id = 0;
     const uint8_t iod_ssr = Rtcm::get_iod_ssr(has_data.header.iod_set_id);
@@ -3494,18 +3783,12 @@ std::string Rtcm::get_MT1058_content_sat(const Galileo_HAS_data& has_data, uint8
 {
     std::string content;
 
-    const std::vector<int> prn = use_clock_subset ? has_data.get_PRNs_in_submask(nsys_index) : has_data.get_PRNs_in_mask(nsys_index);
-    const std::vector<float> delta_clock_c0 = use_clock_subset ? has_data.get_delta_clock_subset_correction_m(nsys_index) : has_data.get_delta_clock_correction_m(nsys_index);
-    const uint8_t num_sats_in_this_system = Rtcm::get_IGM02_satellite_count(has_data, nsys_index, use_clock_subset);
-    const std::vector<float> delta_clock_c1(num_sats_in_this_system);
-    const std::vector<float> delta_clock_c2(num_sats_in_this_system);
-
-    for (uint8_t sat = 0; sat < num_sats_in_this_system; sat++)
+    for (const auto& correction : ssr_clock_corrections(has_data, nsys_index, use_clock_subset))
         {
-            Rtcm::set_IDF011(static_cast<uint8_t>(prn[sat]));
-            Rtcm::set_IDF019(delta_clock_c0[sat]);
-            Rtcm::set_IDF020(delta_clock_c1[sat]);
-            Rtcm::set_IDF021(delta_clock_c2[sat]);
+            Rtcm::set_IDF011(static_cast<uint8_t>(correction.prn));
+            Rtcm::set_IDF019(correction.clock_c0_m);
+            Rtcm::set_IDF020(0.0);  // delta_clock_c1
+            Rtcm::set_IDF021(0.0);  // delta_clock_c2
 
             content += IDF011.to_string() + IDF019.to_string() + IDF020.to_string() +
                        IDF021.to_string();
@@ -3519,7 +3802,8 @@ std::string Rtcm::get_MT1059_header(const Galileo_HAS_data& has_data, uint8_t ns
 {
     std::string header;
 
-    const uint32_t tow = has_data.tow;
+    // SSR Epoch Time: reference time of the corrections, HAS SIS ICD 1.0 Section 7.7
+    const uint32_t tow = has_data.get_time_of_message_s();
     const uint16_t ssr_provider_id = 0;
     const uint8_t ssr_solution_id = 0;
     const uint8_t iod_ssr = Rtcm::get_iod_ssr(has_data.header.iod_set_id);
@@ -3619,7 +3903,8 @@ std::string Rtcm::get_MT1060_header(const Galileo_HAS_data& has_data, uint8_t ns
 {
     std::string header;
 
-    const uint32_t tow = has_data.tow;
+    // SSR Epoch Time: reference time of the corrections, HAS SIS ICD 1.0 Section 7.7
+    const uint32_t tow = has_data.get_time_of_message_s();
     const uint16_t ssr_provider_id = 0;
     const uint8_t ssr_solution_id = 0;
     const uint8_t iod_ssr = Rtcm::get_iod_ssr(has_data.header.iod_set_id);
@@ -3651,30 +3936,19 @@ std::string Rtcm::get_MT1060_content_sat(const Galileo_HAS_data& has_data, uint8
 {
     std::string content;
 
-    const std::vector<int> prn = has_data.get_PRNs_in_mask(nsys_index);
-    const std::vector<uint16_t> gnss_iod = has_data.get_gnss_iod(nsys_index);
-    const std::vector<float> delta_orbit_radial_m = has_data.get_delta_radial_m(nsys_index);
-    const std::vector<float> delta_orbit_in_track_m = has_data.get_delta_in_track_m(nsys_index);
-    const std::vector<float> delta_orbit_cross_track_m = has_data.get_delta_cross_track_m(nsys_index);
-    const std::vector<float> delta_clock_c0 = has_data.get_delta_clock_correction_m(nsys_index);
-
-    const uint8_t num_sats_in_this_system = Rtcm::get_MT1060_satellite_count(has_data, nsys_index);
-    const std::vector<float> delta_clock_c1(num_sats_in_this_system);
-    const std::vector<float> delta_clock_c2(num_sats_in_this_system);
-
-    for (uint8_t sat = 0; sat < num_sats_in_this_system; sat++)
+    for (const auto& correction : ssr_combined_corrections(has_data, nsys_index))
         {
-            Rtcm::set_IDF011(static_cast<uint8_t>(prn[sat]));
-            Rtcm::set_IDF012(Rtcm::get_gnss_iod_lsb(gnss_iod[sat]));
-            Rtcm::set_IDF013(delta_orbit_radial_m[sat]);
-            Rtcm::set_IDF014(delta_orbit_in_track_m[sat]);
-            Rtcm::set_IDF015(delta_orbit_cross_track_m[sat]);
+            Rtcm::set_IDF011(static_cast<uint8_t>(correction.prn));
+            Rtcm::set_IDF012(Rtcm::get_gnss_iod_lsb(correction.iod));
+            Rtcm::set_IDF013(correction.radial_m);
+            Rtcm::set_IDF014(correction.along_track_m);
+            Rtcm::set_IDF015(correction.cross_track_m);
             Rtcm::set_IDF016(0.0);  // dot_orbit_delta_radial_m_s
             Rtcm::set_IDF017(0.0);  // dot_orbit_delta_in_track_m_s
             Rtcm::set_IDF018(0.0);  // dot_orbit_delta_cross_track_m_s
-            Rtcm::set_IDF019(delta_clock_c0[sat]);
-            Rtcm::set_IDF020(delta_clock_c1[sat]);
-            Rtcm::set_IDF021(delta_clock_c2[sat]);
+            Rtcm::set_IDF019(correction.clock_c0_m);
+            Rtcm::set_IDF020(0.0);  // delta_clock_c1
+            Rtcm::set_IDF021(0.0);  // delta_clock_c2
 
             content += IDF011.to_string() + IDF012.to_string() + IDF013.to_string() +
                        IDF014.to_string() + IDF015.to_string() + IDF016.to_string() +
@@ -3689,14 +3963,19 @@ std::string Rtcm::get_MT1060_content_sat(const Galileo_HAS_data& has_data, uint8
 std::vector<std::string> Rtcm::print_IGM01(const Galileo_HAS_data& has_data)
 {
     std::vector<std::string> msgs;
-    const uint8_t nsys = has_data.Nsys;
-    bool ssr_multiple_msg_indicator = true;
-    for (uint8_t sys = 0; sys < nsys; sys++)
+    std::vector<uint8_t> systems_to_print;
+    for (uint8_t sys = 0; sys < has_data.Nsys; sys++)
         {
-            if (sys == nsys - 1)
+            if (!ssr_orbit_corrections(has_data, sys).empty())
                 {
-                    ssr_multiple_msg_indicator = false;  // last message of a sequence
+                    systems_to_print.push_back(sys);
                 }
+        }
+
+    for (size_t i = 0; i < systems_to_print.size(); i++)
+        {
+            const uint8_t sys = systems_to_print[i];
+            const bool ssr_multiple_msg_indicator = (i + 1 != systems_to_print.size());
             const std::string header = Rtcm::get_IGM01_header(has_data, sys, ssr_multiple_msg_indicator);
             const std::string sat_data = Rtcm::get_IGM01_content_sat(has_data, sys);
             std::string message = build_message(header + sat_data);
@@ -3743,14 +4022,26 @@ std::vector<std::string> Rtcm::print_IGM02(const Galileo_HAS_data& has_data, boo
 std::vector<std::string> Rtcm::print_IGM03(const Galileo_HAS_data& has_data)
 {
     std::vector<std::string> msgs;
-    const uint8_t nsys = has_data.Nsys;
-    bool ssr_multiple_msg_indicator = true;
-    for (uint8_t sys = 0; sys < nsys; sys++)
+    // A single SSR Update Interval describes both corrections (see print_MT1060())
+    const uint16_t orbit_validity_seconds = has_data.get_validity_interval_s(has_data.validity_interval_index_orbit_corrections);
+    const uint16_t clock_validity_seconds = has_data.get_validity_interval_s(has_data.validity_interval_index_clock_fullset_corrections);
+    if (ssr_update_interval(orbit_validity_seconds) != ssr_update_interval(clock_validity_seconds))
         {
-            if (sys == nsys - 1)
+            return msgs;
+        }
+    std::vector<uint8_t> systems_to_print;
+    for (uint8_t sys = 0; sys < has_data.Nsys; sys++)
+        {
+            if (!ssr_combined_corrections(has_data, sys).empty())
                 {
-                    ssr_multiple_msg_indicator = false;  // last message of a sequence
+                    systems_to_print.push_back(sys);
                 }
+        }
+
+    for (size_t i = 0; i < systems_to_print.size(); i++)
+        {
+            const uint8_t sys = systems_to_print[i];
+            const bool ssr_multiple_msg_indicator = (i + 1 != systems_to_print.size());
             const std::string header = Rtcm::get_IGM03_header(has_data, sys, ssr_multiple_msg_indicator);
             const std::string sat_data = Rtcm::get_IGM03_content_sat(has_data, sys);
             std::string message = build_message(header + sat_data);
@@ -3801,7 +4092,8 @@ std::string Rtcm::get_IGM01_header(const Galileo_HAS_data& has_data, uint8_t nsy
 {
     std::string header;
 
-    uint32_t tow = has_data.tow;
+    // SSR Epoch Time: reference time of the corrections, HAS SIS ICD 1.0 Section 7.7
+    uint32_t tow = has_data.get_time_of_message_s();
     uint16_t ssr_provider_id = 0;  // ?
     uint8_t igm_version = 0;       // ?
     uint8_t ssr_solution_id = 0;   // ?
@@ -3821,7 +4113,7 @@ std::string Rtcm::get_IGM01_header(const Galileo_HAS_data& has_data, uint8_t nsy
     uint8_t validity_index = has_data.validity_interval_index_orbit_corrections;
     uint16_t validity_seconds = has_data.get_validity_interval_s(validity_index);
     uint8_t ssr_update_interval_ = ssr_update_interval(validity_seconds);
-    uint8_t Nsat = has_data.get_num_satellites()[nsys];
+    const auto Nsat = static_cast<uint8_t>(ssr_orbit_corrections(has_data, nsys).size());
 
     Rtcm::set_DF002(4076);  // Always “4076” for IGS Proprietary Messages
     Rtcm::set_IDF001(igm_version);
@@ -3847,26 +4139,23 @@ std::string Rtcm::get_IGM01_content_sat(const Galileo_HAS_data& has_data, uint8_
 {
     std::string content;
 
-    std::vector<int> prn = has_data.get_PRNs_in_mask(nsys_index);
-    std::vector<uint16_t> gnss_iod = has_data.get_gnss_iod(nsys_index);
-    std::vector<float> delta_orbit_radial_m = has_data.get_delta_radial_m(nsys_index);
-    std::vector<float> delta_orbit_in_track_m = has_data.get_delta_in_track_m(nsys_index);
-    std::vector<float> delta_orbit_cross_track_m = has_data.get_delta_cross_track_m(nsys_index);
-
-    const uint8_t num_sats_in_this_system = has_data.get_num_satellites()[nsys_index];
-    for (uint8_t sat = 0; sat < num_sats_in_this_system; sat++)
+    // IGS SSR v1.00 Table 9 swaps the labels of the cross-track and dot-radial
+    // fields, but its field names and bit lengths follow Table 7 and Table 13:
+    // Delta Orbit Cross-Track (IDF015, 20 bits) comes before Dot Orbit Delta
+    // Radial (IDF016, 21 bits)
+    for (const auto& correction : ssr_orbit_corrections(has_data, nsys_index))
         {
-            Rtcm::set_IDF011(static_cast<uint8_t>(prn[sat]));
-            Rtcm::set_IDF012(Rtcm::get_gnss_iod_lsb(gnss_iod[sat]));
-            Rtcm::set_IDF013(delta_orbit_radial_m[sat]);
-            Rtcm::set_IDF014(delta_orbit_in_track_m[sat]);
-            Rtcm::set_IDF016(0.0);  //  dot_orbit_delta_track_m_s
-            Rtcm::set_IDF015(delta_orbit_cross_track_m[sat]);
+            Rtcm::set_IDF011(static_cast<uint8_t>(correction.prn));
+            Rtcm::set_IDF012(Rtcm::get_gnss_iod_lsb(correction.iod));
+            Rtcm::set_IDF013(correction.radial_m);
+            Rtcm::set_IDF014(correction.along_track_m);
+            Rtcm::set_IDF015(correction.cross_track_m);
+            Rtcm::set_IDF016(0.0);  // dot_orbit_delta_radial_m_s
             Rtcm::set_IDF017(0.0);  // dot_orbit_delta_in_track_m_s
             Rtcm::set_IDF018(0.0);  // dot_orbit_delta_cross_track_m_s
 
             content += IDF011.to_string() + IDF012.to_string() + IDF013.to_string() +
-                       IDF014.to_string() + IDF016.to_string() + IDF015.to_string() +
+                       IDF014.to_string() + IDF015.to_string() + IDF016.to_string() +
                        IDF017.to_string() + IDF018.to_string();
         }
 
@@ -3878,7 +4167,8 @@ std::string Rtcm::get_IGM02_header(const Galileo_HAS_data& has_data, uint8_t nsy
 {
     std::string header;
 
-    uint32_t tow = has_data.tow;
+    // SSR Epoch Time: reference time of the corrections, HAS SIS ICD 1.0 Section 7.7
+    uint32_t tow = has_data.get_time_of_message_s();
     uint16_t ssr_provider_id = 0;  // ?
     uint8_t igm_version = 0;       // ?
     uint8_t ssr_solution_id = 0;   // ?
@@ -3922,18 +4212,12 @@ std::string Rtcm::get_IGM02_content_sat(const Galileo_HAS_data& has_data, uint8_
 {
     std::string content;
 
-    std::vector<int> prn = use_clock_subset ? has_data.get_PRNs_in_submask(nsys_index) : has_data.get_PRNs_in_mask(nsys_index);
-    std::vector<float> delta_clock_c0 = use_clock_subset ? has_data.get_delta_clock_subset_correction_m(nsys_index) : has_data.get_delta_clock_correction_m(nsys_index);
-    const uint8_t num_sats_in_this_system = get_IGM02_satellite_count(has_data, nsys_index, use_clock_subset);
-    std::vector<float> delta_clock_c1(num_sats_in_this_system);
-    std::vector<float> delta_clock_c2(num_sats_in_this_system);
-
-    for (uint8_t sat = 0; sat < num_sats_in_this_system; sat++)
+    for (const auto& correction : ssr_clock_corrections(has_data, nsys_index, use_clock_subset))
         {
-            Rtcm::set_IDF011(static_cast<uint8_t>(prn[sat]));
-            Rtcm::set_IDF019(delta_clock_c0[sat]);
-            Rtcm::set_IDF020(delta_clock_c1[sat]);
-            Rtcm::set_IDF021(delta_clock_c2[sat]);
+            Rtcm::set_IDF011(static_cast<uint8_t>(correction.prn));
+            Rtcm::set_IDF019(correction.clock_c0_m);
+            Rtcm::set_IDF020(0.0);  // delta_clock_c1
+            Rtcm::set_IDF021(0.0);  // delta_clock_c2
 
             content += IDF011.to_string() + IDF019.to_string() + IDF020.to_string() +
                        IDF021.to_string();
@@ -3947,7 +4231,8 @@ std::string Rtcm::get_IGM03_header(const Galileo_HAS_data& has_data, uint8_t nsy
 {
     std::string header;
 
-    uint32_t tow = has_data.tow;
+    // SSR Epoch Time: reference time of the corrections, HAS SIS ICD 1.0 Section 7.7
+    uint32_t tow = has_data.get_time_of_message_s();
     uint16_t ssr_provider_id = 0;  // ?
     uint8_t igm_version = 0;       // ?
     uint8_t ssr_solution_id = 0;   // ?
@@ -3967,7 +4252,7 @@ std::string Rtcm::get_IGM03_header(const Galileo_HAS_data& has_data, uint8_t nsy
     uint8_t validity_index = has_data.validity_interval_index_orbit_corrections;
     uint16_t validity_seconds = has_data.get_validity_interval_s(validity_index);
     uint8_t ssr_update_interval_ = ssr_update_interval(validity_seconds);
-    uint8_t Nsat = has_data.get_num_satellites()[nsys];
+    const auto Nsat = static_cast<uint8_t>(ssr_combined_corrections(has_data, nsys).size());
 
     Rtcm::set_DF002(4076);  // Always “4076” for IGS Proprietary Messages
     Rtcm::set_IDF001(igm_version);
@@ -3993,30 +4278,19 @@ std::string Rtcm::get_IGM03_content_sat(const Galileo_HAS_data& has_data, uint8_
 {
     std::string content;
 
-    const uint8_t num_sats_in_this_system = has_data.get_num_satellites()[nsys_index];
-
-    std::vector<int> prn = has_data.get_PRNs_in_mask(nsys_index);
-    std::vector<uint16_t> gnss_iod = has_data.get_gnss_iod(nsys_index);
-    std::vector<float> delta_orbit_radial_m = has_data.get_delta_radial_m(nsys_index);
-    std::vector<float> delta_orbit_in_track_m = has_data.get_delta_in_track_m(nsys_index);
-    std::vector<float> delta_orbit_cross_track_m = has_data.get_delta_cross_track_m(nsys_index);
-    std::vector<float> delta_clock_c0 = has_data.get_delta_clock_correction_m(nsys_index);
-    std::vector<float> delta_clock_c1(num_sats_in_this_system);
-    std::vector<float> delta_clock_c2(num_sats_in_this_system);
-
-    for (uint8_t sat = 0; sat < num_sats_in_this_system; sat++)
+    for (const auto& correction : ssr_combined_corrections(has_data, nsys_index))
         {
-            Rtcm::set_IDF011(static_cast<uint8_t>(prn[sat]));
-            Rtcm::set_IDF012(Rtcm::get_gnss_iod_lsb(gnss_iod[sat]));
-            Rtcm::set_IDF013(delta_orbit_radial_m[sat]);
-            Rtcm::set_IDF014(delta_orbit_in_track_m[sat]);
-            Rtcm::set_IDF015(delta_orbit_cross_track_m[sat]);
-            Rtcm::set_IDF016(0.0);  // dot_orbit_delta_track_m_s
+            Rtcm::set_IDF011(static_cast<uint8_t>(correction.prn));
+            Rtcm::set_IDF012(Rtcm::get_gnss_iod_lsb(correction.iod));
+            Rtcm::set_IDF013(correction.radial_m);
+            Rtcm::set_IDF014(correction.along_track_m);
+            Rtcm::set_IDF015(correction.cross_track_m);
+            Rtcm::set_IDF016(0.0);  // dot_orbit_delta_radial_m_s
             Rtcm::set_IDF017(0.0);  // dot_orbit_delta_in_track_m_s
             Rtcm::set_IDF018(0.0);  // dot_orbit_delta_cross_track_m_s
-            Rtcm::set_IDF019(delta_clock_c0[sat]);
-            Rtcm::set_IDF020(delta_clock_c1[sat]);
-            Rtcm::set_IDF021(delta_clock_c2[sat]);
+            Rtcm::set_IDF019(correction.clock_c0_m);
+            Rtcm::set_IDF020(0.0);  // delta_clock_c1
+            Rtcm::set_IDF021(0.0);  // delta_clock_c2
 
             content += IDF011.to_string() + IDF012.to_string() + IDF013.to_string() +
                        IDF014.to_string() + IDF015.to_string() + IDF016.to_string() +
@@ -4032,7 +4306,8 @@ std::string Rtcm::get_IGM05_header(const Galileo_HAS_data& has_data, uint8_t nsy
 {
     std::string header;
 
-    uint32_t tow = has_data.tow;
+    // SSR Epoch Time: reference time of the corrections, HAS SIS ICD 1.0 Section 7.7
+    uint32_t tow = has_data.get_time_of_message_s();
     uint16_t ssr_provider_id = 0;  // ?
     uint8_t igm_version = 0;       // ?
     uint8_t ssr_solution_id = 0;   // ?
@@ -4156,19 +4431,7 @@ bool Rtcm::get_has_data_gps_index(const Galileo_HAS_data& has_data, uint8_t& nsy
 
 uint8_t Rtcm::get_MT1057_satellite_count(const Galileo_HAS_data& has_data, uint8_t nsys)
 {
-    const std::vector<int> prns = has_data.get_PRNs_in_mask(nsys);
-    const std::vector<uint16_t> gnss_iod = has_data.get_gnss_iod(nsys);
-    const std::vector<float> delta_orbit_radial_m = has_data.get_delta_radial_m(nsys);
-    const std::vector<float> delta_orbit_in_track_m = has_data.get_delta_in_track_m(nsys);
-    const std::vector<float> delta_orbit_cross_track_m = has_data.get_delta_cross_track_m(nsys);
-
-    size_t count = prns.size();
-    count = std::min(count, gnss_iod.size());
-    count = std::min(count, delta_orbit_radial_m.size());
-    count = std::min(count, delta_orbit_in_track_m.size());
-    count = std::min(count, delta_orbit_cross_track_m.size());
-    count = std::min(count, static_cast<size_t>(63));
-    return static_cast<uint8_t>(count);
+    return static_cast<uint8_t>(ssr_orbit_corrections(has_data, nsys).size());
 }
 
 
@@ -4263,10 +4526,7 @@ bool Rtcm::get_MT1059_tracking_mode_id(const std::string& signal, uint8_t& track
 
 uint8_t Rtcm::get_MT1060_satellite_count(const Galileo_HAS_data& has_data, uint8_t nsys)
 {
-    const std::vector<float> delta_clock_c0 = has_data.get_delta_clock_correction_m(nsys);
-    size_t count = Rtcm::get_MT1057_satellite_count(has_data, nsys);
-    count = std::min(count, delta_clock_c0.size());
-    return static_cast<uint8_t>(count);
+    return static_cast<uint8_t>(ssr_combined_corrections(has_data, nsys).size());
 }
 
 
@@ -4297,6 +4557,11 @@ bool Rtcm::get_IGM05_tracking_mode_id(uint8_t gnss_id, const std::string& signal
             if (signal == "L2 CL")
                 {
                     tracking_mode_id = 8;
+                    return true;
+                }
+            if (signal == "L2 P")
+                {
+                    tracking_mode_id = 10;
                     return true;
                 }
             if (signal == "L5 I")
@@ -4359,9 +4624,7 @@ bool Rtcm::get_IGM05_tracking_mode_id(uint8_t gnss_id, const std::string& signal
 
 uint8_t Rtcm::get_IGM02_satellite_count(const Galileo_HAS_data& has_data, uint8_t nsys, bool use_clock_subset)
 {
-    const auto& prns = use_clock_subset ? has_data.get_PRNs_in_submask(nsys) : has_data.get_PRNs_in_mask(nsys);
-    const auto& delta_clock_c0 = use_clock_subset ? has_data.get_delta_clock_subset_correction_m(nsys) : has_data.get_delta_clock_correction_m(nsys);
-    return static_cast<uint8_t>(std::min(prns.size(), delta_clock_c0.size()));
+    return static_cast<uint8_t>(ssr_clock_corrections(has_data, nsys, use_clock_subset).size());
 }
 
 
@@ -4485,7 +4748,11 @@ uint32_t Rtcm::get_msm_signal_id(const Gnss_Synchro& gnss_synchro)
         {
             if ((signal_spec.system == gnss_synchro.System) && (signal == signal_spec.receiver_signal))
                 {
-                    return signal_spec.rtcm_signal_id;
+                    if (gnss_synchro.observation_code()[0] == '\0')
+                        {
+                            return 0;
+                        }
+                    return gnss_synchro.tracking_component == Gnss_Synchro::TrackingComponent::Pilot ? signal_spec.pilot_rtcm_signal_id : signal_spec.rtcm_signal_id;
                 }
         }
     return 0;
@@ -4700,32 +4967,34 @@ uint32_t Rtcm::get_msm_message_number_from_inputs(uint32_t msm_type,
 }
 
 
-std::vector<std::pair<int32_t, Gnss_Synchro>> Rtcm::sort_by_PRN_mask(const std::vector<std::pair<int32_t, Gnss_Synchro>>& synchro_map) const
+std::map<uint32_t, Gnss_Synchro> Rtcm::get_msm_satellite_references(const std::map<int32_t, Gnss_Synchro>& observables)
 {
-    std::vector<std::pair<int32_t, Gnss_Synchro>>::const_iterator synchro_map_iter;
-    std::vector<std::pair<int32_t, Gnss_Synchro>> my_vec;
-    struct
-    {
-        bool operator()(const std::pair<int32_t, Gnss_Synchro>& a, const std::pair<int32_t, Gnss_Synchro>& b)
+    std::map<uint32_t, Gnss_Synchro> satellite_references;
+    for (const auto& observable : observables)
         {
-            uint32_t value_a = 64 - a.second.PRN;
-            uint32_t value_b = 64 - b.second.PRN;
-            return value_a < value_b;
+            // insert() keeps the first observable of each satellite
+            satellite_references.insert(std::make_pair(observable.second.PRN, observable.second));
         }
-    } has_lower_pos;
+    return satellite_references;
+}
 
-    for (synchro_map_iter = synchro_map.cbegin();
-        synchro_map_iter != synchro_map.cend();
-        synchro_map_iter++)
 
+double Rtcm::get_msm_rough_range_m(const Gnss_Synchro& satellite_reference)
+{
+    const double meters_to_miliseconds = SPEED_OF_LIGHT_M_S * 0.001;
+    return std::round(satellite_reference.Pseudorange_m / meters_to_miliseconds / TWO_N10) * meters_to_miliseconds * TWO_N10;
+}
+
+
+bool Rtcm::get_msm_rough_phase_range_rate_m_s(const Gnss_Synchro& satellite_reference, double& rough_rate_m_s)
+{
+    double lambda = 0.0;
+    if (!get_msm_signal_wavelength(satellite_reference, lambda))
         {
-            std::pair<int32_t, Gnss_Synchro> p(synchro_map_iter->first, synchro_map_iter->second);
-            my_vec.push_back(p);
+            return false;
         }
-
-    std::sort(my_vec.begin(), my_vec.end(), has_lower_pos);
-    std::reverse(my_vec.begin(), my_vec.end());
-    return my_vec;
+    rough_rate_m_s = std::round(-satellite_reference.Carrier_Doppler_hz * lambda);
+    return (rough_rate_m_s >= -8191.0) && (rough_rate_m_s <= 8191.0);
 }
 
 
@@ -4849,7 +5118,7 @@ boost::posix_time::ptime Rtcm::compute_GPS_time(const Gps_CNAV_Ephemeris& eph, d
 boost::posix_time::ptime Rtcm::compute_Galileo_time(const Galileo_Ephemeris& eph, double obs_time) const
 {
     const double galileo_t = obs_time;
-    const boost::posix_time::time_duration t_duration = boost::posix_time::milliseconds(static_cast<long>((galileo_t + 604800 * static_cast<double>(eph.WN)) * 1000));  // NOLINT(google-runtime-int)
+    const boost::posix_time::time_duration t_duration = boost::posix_time::milliseconds(static_cast<int64_t>((galileo_t + 604800 * static_cast<double>(eph.WN)) * 1000));
     boost::posix_time::ptime p_time(boost::gregorian::date(1999, 8, 22), t_duration);
     return p_time;
 }
@@ -4862,120 +5131,54 @@ boost::posix_time::ptime Rtcm::compute_GLONASS_time(const Glonass_Gnav_Ephemeris
 }
 
 
-uint32_t Rtcm::lock_time(const Gps_Ephemeris& eph, double obs_time, const Gnss_Synchro& gnss_synchro)
+uint32_t Rtcm::lock_time(const boost::posix_time::ptime& current_time, const Gnss_Synchro& gnss_synchro)
 {
-    std::size_t lock_time_index = 0;
-    if (!get_lock_time_index(gnss_synchro, lock_time_index))
+    if (!is_supported_lock_time_prn(gnss_synchro))
         {
             return 0;
         }
 
-    const boost::posix_time::ptime current_time = Rtcm::compute_GPS_time(eph, obs_time);
-    boost::posix_time::ptime& last_lock_time = Rtcm::gps_L1_last_lock_time[lock_time_index];
-    if (last_lock_time.is_not_a_date_time())  // || CHECK LLI!!......)
+    // Each signal has its own continuous-tracking period, which a cycle slip
+    // restarts. So does a signal not seen before or whose carrier phase was
+    // realigned (see reset_lock_time()).
+    boost::posix_time::ptime& lock_start = lock_start_time[lock_time_key(gnss_synchro)];
+    if (lock_start.is_not_a_date_time() || (current_time < lock_start) ||
+        gnss_synchro.Flag_cycle_slip || gnss_synchro.Flag_half_cycle_slip)
         {
-            last_lock_time = current_time;
+            lock_start = current_time;
         }
-    const boost::posix_time::time_duration lock_duration = current_time - last_lock_time;
-    const auto lock_time_in_seconds = static_cast<uint32_t>(lock_duration.total_seconds());
-    // Debug:
-    // std::cout << "lock time PRN " << gnss_synchro.PRN << ": " << lock_time_in_seconds <<  "  current time: " << current_time << '\n';
-    return lock_time_in_seconds;
+    const boost::posix_time::time_duration lock_duration = current_time - lock_start;
+    return static_cast<uint32_t>(lock_duration.total_seconds());
+}
+
+
+uint32_t Rtcm::lock_time(const Gps_Ephemeris& eph, double obs_time, const Gnss_Synchro& gnss_synchro)
+{
+    return Rtcm::lock_time(Rtcm::compute_GPS_time(eph, obs_time), gnss_synchro);
 }
 
 
 uint32_t Rtcm::lock_time(const Gps_CNAV_Ephemeris& eph, double obs_time, const Gnss_Synchro& gnss_synchro)
 {
-    std::size_t lock_time_index = 0;
-    if (!get_lock_time_index(gnss_synchro, lock_time_index))
-        {
-            return 0;
-        }
-
-    const boost::posix_time::ptime current_time = Rtcm::compute_GPS_time(eph, obs_time);
-    boost::posix_time::ptime& last_lock_time = Rtcm::gps_L2_last_lock_time[lock_time_index];
-    if (last_lock_time.is_not_a_date_time())  // || CHECK LLI!!......)
-        {
-            last_lock_time = current_time;
-        }
-    const boost::posix_time::time_duration lock_duration = current_time - last_lock_time;
-    const auto lock_time_in_seconds = static_cast<uint32_t>(lock_duration.total_seconds());
-    return lock_time_in_seconds;
+    return Rtcm::lock_time(Rtcm::compute_GPS_time(eph, obs_time), gnss_synchro);
 }
 
 
 uint32_t Rtcm::lock_time(const Galileo_Ephemeris& eph, double obs_time, const Gnss_Synchro& gnss_synchro)
 {
-    std::size_t lock_time_index = 0;
-    if (!get_lock_time_index(gnss_synchro, lock_time_index))
-        {
-            return 0;
-        }
-
-    const boost::posix_time::ptime current_time = Rtcm::compute_Galileo_time(eph, obs_time);
-
-    boost::posix_time::ptime* last_lock_time = nullptr;
-    const std::string sig_(gnss_synchro.Signal);
-    if (sig_ == "1B")
-        {
-            last_lock_time = &Rtcm::gal_E1_last_lock_time[lock_time_index];
-        }
-    if ((sig_ == "5X") || (sig_ == "8X") || (sig_ == "7X"))
-        {
-            last_lock_time = &Rtcm::gal_E5_last_lock_time[lock_time_index];
-        }
-    if (last_lock_time == nullptr)
-        {
-            return 0;
-        }
-
-    if (last_lock_time->is_not_a_date_time())  // || CHECK LLI!!......)
-        {
-            *last_lock_time = current_time;
-        }
-
-    const boost::posix_time::time_duration lock_duration = current_time - *last_lock_time;
-
-    const auto lock_time_in_seconds = static_cast<uint32_t>(lock_duration.total_seconds());
-    return lock_time_in_seconds;
+    return Rtcm::lock_time(Rtcm::compute_Galileo_time(eph, obs_time), gnss_synchro);
 }
 
 
 uint32_t Rtcm::lock_time(const Glonass_Gnav_Ephemeris& eph, double obs_time, const Gnss_Synchro& gnss_synchro)
 {
-    std::size_t lock_time_index = 0;
-    if (!get_lock_time_index(gnss_synchro, lock_time_index))
-        {
-            return 0;
-        }
+    return Rtcm::lock_time(Rtcm::compute_GLONASS_time(eph, obs_time), gnss_synchro);
+}
 
-    const boost::posix_time::ptime current_time = Rtcm::compute_GLONASS_time(eph, obs_time);
 
-    boost::posix_time::ptime* last_lock_time = nullptr;
-    const std::string sig_(gnss_synchro.Signal);
-    const std::string sig = sig_.substr(0, 2);
-    if (sig == "1G")
-        {
-            last_lock_time = &Rtcm::glo_L1_last_lock_time[lock_time_index];
-        }
-    if (sig == "2G")
-        {
-            last_lock_time = &Rtcm::glo_L2_last_lock_time[lock_time_index];
-        }
-    if (last_lock_time == nullptr)
-        {
-            return 0;
-        }
-
-    if (last_lock_time->is_not_a_date_time())  // || CHECK LLI!!......)
-        {
-            *last_lock_time = current_time;
-        }
-
-    const boost::posix_time::time_duration lock_duration = current_time - *last_lock_time;
-
-    const auto lock_time_in_seconds = static_cast<uint32_t>(lock_duration.total_seconds());
-    return lock_time_in_seconds;
+void Rtcm::reset_lock_time(const Gnss_Synchro& gnss_synchro)
+{
+    lock_start_time.erase(lock_time_key(gnss_synchro));
 }
 
 
@@ -6439,8 +6642,7 @@ int32_t Rtcm::set_DF312(const Galileo_Ephemeris& gal_eph)
 
 int32_t Rtcm::set_DF313(const Galileo_Ephemeris& gal_eph)
 {
-    const auto bdg_E5b_E1 = static_cast<uint32_t>(std::round(gal_eph.BGD_E1E5b));
-    // bdg_E5b_E1 = 0; // reserved
+    const auto bdg_E5b_E1 = static_cast<int32_t>(std::round(gal_eph.BGD_E1E5b / BGD_E1_E5B_5_LSB));
     DF313 = std::bitset<10>(bdg_E5b_E1);
     return 0;
 }
@@ -6456,6 +6658,34 @@ int32_t Rtcm::set_DF314(const Galileo_Ephemeris& gal_eph)
 int32_t Rtcm::set_DF315(const Galileo_Ephemeris& gal_eph)
 {
     DF315 = std::bitset<1>(gal_eph.E5a_DVS);
+    return 0;
+}
+
+
+int32_t Rtcm::set_DF316(const Galileo_Ephemeris& gal_eph)
+{
+    DF316 = std::bitset<2>(gal_eph.E5b_HS);
+    return 0;
+}
+
+
+int32_t Rtcm::set_DF317(const Galileo_Ephemeris& gal_eph)
+{
+    DF317 = std::bitset<1>(gal_eph.E5b_DVS);
+    return 0;
+}
+
+
+int32_t Rtcm::set_DF287(const Galileo_Ephemeris& gal_eph)
+{
+    DF287 = std::bitset<2>(gal_eph.E1B_HS);
+    return 0;
+}
+
+
+int32_t Rtcm::set_DF288(const Galileo_Ephemeris& gal_eph)
+{
+    DF288 = std::bitset<1>(gal_eph.E1B_DVS);
     return 0;
 }
 
@@ -6595,7 +6825,7 @@ std::string Rtcm::set_DF396(const std::map<int32_t, Gnss_Synchro>& observables)
 int32_t Rtcm::set_DF397(const Gnss_Synchro& gnss_synchro)
 {
     const double meters_to_miliseconds = SPEED_OF_LIGHT_M_S * 0.001;
-    const double rough_range_s = std::round(gnss_synchro.Pseudorange_m / meters_to_miliseconds / TWO_N10) * meters_to_miliseconds * TWO_N10;
+    const double rough_range_s = get_msm_rough_range_m(gnss_synchro);
 
     uint32_t int_ms = 0;
 
@@ -6616,7 +6846,7 @@ int32_t Rtcm::set_DF397(const Gnss_Synchro& gnss_synchro)
 int32_t Rtcm::set_DF398(const Gnss_Synchro& gnss_synchro)
 {
     const double meters_to_miliseconds = SPEED_OF_LIGHT_M_S * 0.001;
-    const double rough_range_m = std::round(gnss_synchro.Pseudorange_m / meters_to_miliseconds / TWO_N10) * meters_to_miliseconds * TWO_N10;
+    const double rough_range_m = get_msm_rough_range_m(gnss_synchro);
     uint32_t rr_mod_ms;
     if ((rough_range_m <= 0.0) || (rough_range_m > meters_to_miliseconds * 255.0))
         {
@@ -6633,16 +6863,11 @@ int32_t Rtcm::set_DF398(const Gnss_Synchro& gnss_synchro)
 
 int32_t Rtcm::set_DF399(const Gnss_Synchro& gnss_synchro)
 {
-    double lambda = 0.0;
     int32_t rough_phase_range_rate_ms = -8192;  // 2000h: invalid value
-
-    if (get_msm_signal_wavelength(gnss_synchro, lambda))
+    double rough_rate = 0.0;
+    if (get_msm_rough_phase_range_rate_m_s(gnss_synchro, rough_rate))
         {
-            const double rough_rate = std::round(-gnss_synchro.Carrier_Doppler_hz * lambda);
-            if ((rough_rate >= -8191.0) && (rough_rate <= 8191.0))
-                {
-                    rough_phase_range_rate_ms = static_cast<int32_t>(rough_rate);
-                }
+            rough_phase_range_rate_ms = static_cast<int32_t>(rough_rate);
         }
 
     DF399 = std::bitset<14>(rough_phase_range_rate_ms);
@@ -6650,10 +6875,16 @@ int32_t Rtcm::set_DF399(const Gnss_Synchro& gnss_synchro)
 }
 
 
-int32_t Rtcm::set_DF400(const Gnss_Synchro& gnss_synchro)
+// The fine values of DF400, DF401 and DF404 to DF406 are differences with
+// respect to the rough range and rate of the satellite (DF397 to DF399), which
+// all of its signals share. Rounding each signal's own rough value instead
+// would offset a signal by one rough-range step (292.77 m) or by 1 m/s
+// whenever its value and the satellite reference fall on different sides of a
+// rounding boundary.
+int32_t Rtcm::set_DF400(const Gnss_Synchro& gnss_synchro, const Gnss_Synchro& satellite_reference)
 {
     const double meters_to_miliseconds = SPEED_OF_LIGHT_M_S * 0.001;
-    const double rough_range_m = std::round(gnss_synchro.Pseudorange_m / meters_to_miliseconds / TWO_N10) * meters_to_miliseconds * TWO_N10;
+    const double rough_range_m = get_msm_rough_range_m(satellite_reference);
     const double psrng_s = gnss_synchro.Pseudorange_m - rough_range_m;
     int32_t fine_pseudorange;
 
@@ -6671,10 +6902,10 @@ int32_t Rtcm::set_DF400(const Gnss_Synchro& gnss_synchro)
 }
 
 
-int32_t Rtcm::set_DF401(const Gnss_Synchro& gnss_synchro)
+int32_t Rtcm::set_DF401(const Gnss_Synchro& gnss_synchro, const Gnss_Synchro& satellite_reference)
 {
     const double meters_to_miliseconds = SPEED_OF_LIGHT_M_S * 0.001;
-    const double rough_range_m = std::round(gnss_synchro.Pseudorange_m / meters_to_miliseconds / TWO_N10) * meters_to_miliseconds * TWO_N10;
+    const double rough_range_m = get_msm_rough_range_m(satellite_reference);
     int64_t fine_phaserange;
 
     double lambda = 0.0;
@@ -6685,16 +6916,11 @@ int32_t Rtcm::set_DF401(const Gnss_Synchro& gnss_synchro)
         }
     else
         {
-            double phrng_m = (gnss_synchro.Carrier_phase_rads / TWO_PI) * lambda - rough_range_m;
-
-            /* Subtract phase - pseudorange integer cycle offset */
-            /* TODO: check LLI! */
-            double cp = gnss_synchro.Carrier_phase_rads / TWO_PI;  // ?
-            if (std::fabs(phrng_m - cp) > 1171.0)
-                {
-                    cp = std::round(phrng_m / lambda) * lambda;
-                }
-            phrng_m -= cp;
+            // The PVT block aligns the carrier phase of each channel with its
+            // pseudorange at lock, so the phase-range keeps its integer-cycle
+            // continuity without any offset here. Removing cycles to center it
+            // on the rough range would change its ambiguity at every epoch.
+            const double phrng_m = (gnss_synchro.Carrier_phase_rads / TWO_PI) * lambda - rough_range_m;
 
             if (std::fabs(phrng_m) > 1171.0)
                 {
@@ -6747,14 +6973,15 @@ int32_t Rtcm::set_DF403(const Gnss_Synchro& gnss_synchro)
 }
 
 
-int32_t Rtcm::set_DF404(const Gnss_Synchro& gnss_synchro)
+int32_t Rtcm::set_DF404(const Gnss_Synchro& gnss_synchro, const Gnss_Synchro& satellite_reference)
 {
     double lambda = 0.0;
+    double rough_phase_range_rate = 0.0;
     int32_t fine_phaserange_rate = -16384;  // 4000h: invalid value
 
-    if (get_msm_signal_wavelength(gnss_synchro, lambda))
+    if (get_msm_signal_wavelength(gnss_synchro, lambda) &&
+        get_msm_rough_phase_range_rate_m_s(satellite_reference, rough_phase_range_rate))
         {
-            const double rough_phase_range_rate = std::round(-gnss_synchro.Carrier_Doppler_hz * lambda);
             const double phrr = (-gnss_synchro.Carrier_Doppler_hz * lambda - rough_phase_range_rate);
             if (std::fabs(phrr) <= 1.6384)
                 {
@@ -6767,10 +6994,10 @@ int32_t Rtcm::set_DF404(const Gnss_Synchro& gnss_synchro)
 }
 
 
-int32_t Rtcm::set_DF405(const Gnss_Synchro& gnss_synchro)
+int32_t Rtcm::set_DF405(const Gnss_Synchro& gnss_synchro, const Gnss_Synchro& satellite_reference)
 {
     const double meters_to_miliseconds = SPEED_OF_LIGHT_M_S * 0.001;
-    const double rough_range_m = std::round(gnss_synchro.Pseudorange_m / meters_to_miliseconds / TWO_N10) * meters_to_miliseconds * TWO_N10;
+    const double rough_range_m = get_msm_rough_range_m(satellite_reference);
     const double psrng_s = gnss_synchro.Pseudorange_m - rough_range_m;
     int64_t fine_pseudorange;
 
@@ -6787,11 +7014,11 @@ int32_t Rtcm::set_DF405(const Gnss_Synchro& gnss_synchro)
 }
 
 
-int32_t Rtcm::set_DF406(const Gnss_Synchro& gnss_synchro)
+int32_t Rtcm::set_DF406(const Gnss_Synchro& gnss_synchro, const Gnss_Synchro& satellite_reference)
 {
     int64_t fine_phaserange_ex;
     const double meters_to_miliseconds = SPEED_OF_LIGHT_M_S * 0.001;
-    const double rough_range_m = std::round(gnss_synchro.Pseudorange_m / meters_to_miliseconds / TWO_N10) * meters_to_miliseconds * TWO_N10;
+    const double rough_range_m = get_msm_rough_range_m(satellite_reference);
     double lambda = 0.0;
     if (!get_msm_signal_wavelength(gnss_synchro, lambda))
         {
@@ -6800,16 +7027,8 @@ int32_t Rtcm::set_DF406(const Gnss_Synchro& gnss_synchro)
         }
     else
         {
-            double phrng_m = (gnss_synchro.Carrier_phase_rads / TWO_PI) * lambda - rough_range_m;
-
-            /* Subtract phase - pseudorange integer cycle offset */
-            /* TODO: check LLI! */
-            double cp = gnss_synchro.Carrier_phase_rads / TWO_PI;  // ?
-            if (std::fabs(phrng_m - cp) > 1171.0)
-                {
-                    cp = std::round(phrng_m / lambda) * lambda;
-                }
-            phrng_m -= cp;
+            // See set_DF401(): the phase-range is used as is, without removing cycles
+            const double phrng_m = (gnss_synchro.Carrier_phase_rads / TWO_PI) * lambda - rough_range_m;
 
             if (std::fabs(phrng_m) > 1171.0)
                 {
@@ -7086,7 +7305,7 @@ void Rtcm::set_IDF013(float delta_orbit_radial_m)
 {
     const float scale = 1.0e4;
     const int32_t max_value = 2097151;
-    auto delta_orbit_radial = static_cast<int32_t>((delta_orbit_radial_m * scale));
+    auto delta_orbit_radial = static_cast<int32_t>(std::lround(delta_orbit_radial_m * scale));
     if (delta_orbit_radial > max_value)
         {
             delta_orbit_radial = max_value;
@@ -7103,7 +7322,7 @@ void Rtcm::set_IDF014(float delta_orbit_in_track_m)
 {
     const float scale = 2500.0;
     const int32_t max_value = 524287;
-    auto delta_orbit_in_track = static_cast<int32_t>((delta_orbit_in_track_m * scale));
+    auto delta_orbit_in_track = static_cast<int32_t>(std::lround(delta_orbit_in_track_m * scale));
     if (delta_orbit_in_track > max_value)
         {
             delta_orbit_in_track = max_value;
@@ -7120,7 +7339,7 @@ void Rtcm::set_IDF015(float delta_orbit_cross_track_m)
 {
     const float scale = 2500.0;
     const int32_t max_value = 524287;
-    auto delta_orbit_cross_track = static_cast<int32_t>((delta_orbit_cross_track_m * scale));
+    auto delta_orbit_cross_track = static_cast<int32_t>(std::lround(delta_orbit_cross_track_m * scale));
     if (delta_orbit_cross_track > max_value)
         {
             delta_orbit_cross_track = max_value;
@@ -7137,7 +7356,7 @@ void Rtcm::set_IDF016(float dot_orbit_delta_track_m_s)
 {
     const float scale = 1.0e6;
     const int32_t max_value = 1048575;
-    auto dot_orbit_delta_track = static_cast<int32_t>((dot_orbit_delta_track_m_s * scale));
+    auto dot_orbit_delta_track = static_cast<int32_t>(std::lround(dot_orbit_delta_track_m_s * scale));
     if (dot_orbit_delta_track > max_value)
         {
             dot_orbit_delta_track = max_value;
@@ -7154,7 +7373,7 @@ void Rtcm::set_IDF017(float dot_orbit_delta_in_track_m_s)
 {
     const float scale = 250000.0;
     const int32_t max_value = 262143;
-    auto dot_orbit_delta_in_track = static_cast<int32_t>((dot_orbit_delta_in_track_m_s * scale));
+    auto dot_orbit_delta_in_track = static_cast<int32_t>(std::lround(dot_orbit_delta_in_track_m_s * scale));
     if (dot_orbit_delta_in_track > max_value)
         {
             dot_orbit_delta_in_track = max_value;
@@ -7171,7 +7390,7 @@ void Rtcm::set_IDF018(float dot_orbit_delta_cross_track_m_s)
 {
     const float scale = 250000.0;
     const int32_t max_value = 262143;
-    auto dot_orbit_delta_cross_track = static_cast<int32_t>((dot_orbit_delta_cross_track_m_s * scale));
+    auto dot_orbit_delta_cross_track = static_cast<int32_t>(std::lround(dot_orbit_delta_cross_track_m_s * scale));
     if (dot_orbit_delta_cross_track > max_value)
         {
             dot_orbit_delta_cross_track = max_value;
@@ -7188,7 +7407,7 @@ void Rtcm::set_IDF019(float delta_clock_c0_m)
 {
     const float scale = 1.0e4;
     const int32_t max_value = 2097151;
-    auto delta_clock_c0 = static_cast<int32_t>((delta_clock_c0_m * scale));
+    auto delta_clock_c0 = static_cast<int32_t>(std::lround(delta_clock_c0_m * scale));
     if (delta_clock_c0 > max_value)
         {
             delta_clock_c0 = max_value;
@@ -7205,7 +7424,7 @@ void Rtcm::set_IDF020(float delta_clock_c1_m_s)
 {
     const float scale = 1.0e6;
     const int32_t max_value = 1048575;
-    auto delta_clock_c1 = static_cast<int32_t>((delta_clock_c1_m_s * scale));
+    auto delta_clock_c1 = static_cast<int32_t>(std::lround(delta_clock_c1_m_s * scale));
     if (delta_clock_c1 > max_value)
         {
             delta_clock_c1 = max_value;
@@ -7222,7 +7441,7 @@ void Rtcm::set_IDF021(float delta_clock_c2_m_s2)
 {
     const float scale = 5.0e8;
     const int32_t max_value = 67108863;
-    auto delta_clock_c2 = static_cast<int32_t>((delta_clock_c2_m_s2 * scale));
+    auto delta_clock_c2 = static_cast<int32_t>(std::lround(delta_clock_c2_m_s2 * scale));
     if (delta_clock_c2 > max_value)
         {
             delta_clock_c2 = max_value;
@@ -7264,8 +7483,8 @@ void Rtcm::set_IDF024(uint8_t gnss_signal_tracking_mode_id)
 void Rtcm::set_IDF025(float code_bias_m)
 {
     const float scale = 100.0;
-    const int16_t max_value = 8191;
-    auto code_bias = static_cast<int16_t>((code_bias_m * scale));
+    const int32_t max_value = 8191;
+    auto code_bias = static_cast<int32_t>(std::lround(code_bias_m * scale));
     if (code_bias > max_value)
         {
             code_bias = max_value;

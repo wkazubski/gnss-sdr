@@ -17,7 +17,7 @@
 #include "rtklib_conversions.h"
 #include "Beidou_CNAV2.h"
 #include "Beidou_DNAV.h"             // for BEIDOU_DNAV_BDT2GPST_WEEK_NUM_OFFSET
-#include "MATH_CONSTANTS.h"          // for GNSS_PI, TWO_PI
+#include "GNSS_MATH_CONSTANTS.h"     // for GNSS_PI, TWO_PI
 #include "beidou_cnav1_ephemeris.h"  // for Beidou_Cnav1_Ephemeris
 #include "beidou_dnav_almanac.h"     // for Beidou_Dnav_Almanac
 #include "beidou_dnav_ephemeris.h"   // for Beidou_Dnav_Ephemeris
@@ -33,32 +33,13 @@
 #include "gps_cnav_ephemeris.h"      // for Gps_CNAV_Ephemeris
 #include "gps_ephemeris.h"           // for Gps_Ephemeris
 #include "rtklib_rtkcmn.h"
+#include <algorithm>
 #include <cmath>
+#include <utility>
 #include <vector>
 
 namespace
 {
-const HAS_obs_corrections* find_has_obs_correction(const std::map<std::string, std::map<int, HAS_obs_corrections>>& has_obs_corr,
-    const std::vector<std::string>& signal_candidates,
-    int prn)
-{
-    for (const auto& signal : signal_candidates)
-        {
-            const auto signal_it = has_obs_corr.find(signal);
-            if (signal_it == has_obs_corr.cend())
-                {
-                    continue;
-                }
-
-            const auto prn_it = signal_it->second.find(prn);
-            if (prn_it != signal_it->second.cend())
-                {
-                    return &prn_it->second;
-                }
-        }
-    return nullptr;
-}
-
 // Resolves a week number known only mod `cycle` (256 for the 8-bit GPS
 // almanac WNa, 4 for the 2-bit Galileo WNa) to the full week closest to
 // ref_week; generalizes adjgpsweek(). ref_week <= 0 (no reference) returns
@@ -167,70 +148,226 @@ static int32_t gps_cnav_ura_to_rtklib_sva(int32_t uraed, int32_t uraned0)
 }
 
 
-unsigned char rtklib_obs_code(char system, const std::string& signal, int band)
+bool HAS_carrier_continuity::changed(int sat, const std::string& signal, bool orbit_clock_applied, const std::string& phase_bias_signal)
 {
-    auto code = static_cast<unsigned char>(CODE_NONE);
-    switch (band)
+    const auto state = std::make_pair(orbit_clock_applied, phase_bias_signal);
+    const auto key = std::make_pair(sat, signal);
+    const auto it = d_states.find(key);
+    if (it == d_states.end())
         {
-        case 0:
-            code = static_cast<unsigned char>(CODE_L1C);
-            break;
-        case 1:
-            code = static_cast<unsigned char>(CODE_L2S);
-            break;
-        case 2:
-            code = static_cast<unsigned char>(CODE_L5X);
-            break;
-        default:
-            break;
+            // first observation of the signal: its ambiguity starts here
+            d_states.insert(std::make_pair(key, state));
+            return false;
         }
+    const bool state_changed = it->second != state;
+    it->second = state;
+    return state_changed;
+}
+
+
+namespace
+{
+// HAS bias names of a signal with data and pilot components: the tracked
+// component first, then the other component of the same signal, then their
+// combination. Galileo HAS only broadcasts the pilot biases (E1-C, E5a-Q,
+// E5b-Q, E6-C), so without the fallback a receiver tracking the data component
+// would get no signal bias at all.
+std::vector<std::string> has_component_candidates(bool tracking_pilot,
+    const std::string& data,
+    const std::string& pilot,
+    const std::string& combined)
+{
+    if (tracking_pilot)
+        {
+            return {pilot, data, combined};
+        }
+    return {data, pilot, combined};
+}
+}  // namespace
+
+
+std::vector<std::string> has_signal_candidates(char system, const std::string& signal, bool tracking_pilot)
+{
+    // The bias of a different signal (e.g. L2 P for L2C) is never used
     switch (system)
         {
         case 'G':
-            if (signal == "1S")
+            if (signal == "1C")
                 {
-                    // the L1C pilot provides code and carrier measurements
-                    code = static_cast<unsigned char>(CODE_L1L);
+                    return {"L1 C/A"};
+                }
+            if (signal == "2S")
+                {
+                    // L2 CM and L2 CL are time-multiplexed chip by chip into the same L2C code
+                    return {"L2 CM", "L2 CL", "L2 CM+CL"};
+                }
+            if (signal == "L5")
+                {
+                    return has_component_candidates(tracking_pilot, "L5 I", "L5 Q", "L5 I + L5 Q");
                 }
             break;
         case 'E':
+            if (signal == "1B")
+                {
+                    return has_component_candidates(tracking_pilot, "E1-B I/NAV OS", "E1-C", "E1-B + E1-C");
+                }
+            if (signal == "5X")
+                {
+                    return has_component_candidates(tracking_pilot, "E5a-I F/NAV OS", "E5a-Q", "E5a-I+E5a-Q");
+                }
             if (signal == "7X")
                 {
-                    code = static_cast<unsigned char>(CODE_L7X);
+                    return has_component_candidates(tracking_pilot, "E5b-I I/NAV OS", "E5b-Q", "E5b-I+E5b-Q");
                 }
             if (signal == "E6")
                 {
-                    code = static_cast<unsigned char>(CODE_L6B);
-                }
-            break;
-        case 'R':
-            if (signal == "2G")
-                {
-                    code = static_cast<unsigned char>(CODE_L2C);
-                }
-            break;
-        case 'C':
-            if (signal == "B1")
-                {
-                    code = static_cast<unsigned char>(CODE_L2I);
-                }
-            else if (signal == "B3")
-                {
-                    code = static_cast<unsigned char>(CODE_L6I);
-                }
-            else if (signal == "1D")
-                {
-                    code = static_cast<unsigned char>(CODE_L1P);
-                }
-            else if (signal == "5D")
-                {
-                    code = static_cast<unsigned char>(CODE_L5D);
+                    return has_component_candidates(tracking_pilot, "E6-B C/NAV HAS", "E6-C", "E6-B + E6-C");
                 }
             break;
         default:
             break;
         }
-    return code;
+    return {};
+}
+
+
+unsigned char has_signal_obs_code(char system, const std::string& has_signal)
+{
+    struct Has_Signal_Code
+    {
+        char system;
+        const char* has_signal;
+        unsigned char code;
+    };
+    static const Has_Signal_Code codes[] = {
+        {'G', "L1 C/A", CODE_L1C},
+        {'G', "L2 CM", CODE_L2S},
+        {'G', "L2 CL", CODE_L2L},
+        {'G', "L2 CM+CL", CODE_L2X},
+        {'G', "L5 I", CODE_L5I},
+        {'G', "L5 Q", CODE_L5Q},
+        {'G', "L5 I + L5 Q", CODE_L5X},
+        {'E', "E1-B I/NAV OS", CODE_L1B},
+        {'E', "E1-C", CODE_L1C},
+        {'E', "E1-B + E1-C", CODE_L1X},
+        {'E', "E5a-I F/NAV OS", CODE_L5I},
+        {'E', "E5a-Q", CODE_L5Q},
+        {'E', "E5a-I+E5a-Q", CODE_L5X},
+        {'E', "E5b-I I/NAV OS", CODE_L7I},
+        {'E', "E5b-Q", CODE_L7Q},
+        {'E', "E5b-I+E5b-Q", CODE_L7X},
+        {'E', "E6-B C/NAV HAS", CODE_L6B},
+        {'E', "E6-C", CODE_L6C},
+        {'E', "E6-B + E6-C", CODE_L6X}};
+    for (const auto& entry : codes)
+        {
+            if (entry.system == system && has_signal == entry.has_signal)
+                {
+                    return entry.code;
+                }
+        }
+    return CODE_NONE;
+}
+
+
+bool ssr_orbit_and_clock_corrections(const ssr_t& ssr,
+    const gtime_t& time,
+    double max_age_s,
+    HAS_orbit_corrections& orbit,
+    HAS_clock_corrections& clock)
+{
+    // limits of RTKLIB's satpos_ssr()
+    const double max_orbit_correction_m = 10.0;
+    const double max_clock_correction_m = 1e-6 * SPEED_OF_LIGHT_M_S;
+    const double max_age_high_rate_clock_s = 10.0;
+
+    // orbit and clock corrections of the same SSR issue
+    if (ssr.t0[0].time == 0 || ssr.t0[1].time == 0 || ssr.iod[0] != ssr.iod[1])
+        {
+            return false;
+        }
+    double orbit_time_s = timediff(time, ssr.t0[0]);
+    double clock_time_s = timediff(time, ssr.t0[1]);
+    if (std::fabs(orbit_time_s) > max_age_s || std::fabs(clock_time_s) > max_age_s)
+        {
+            return false;
+        }
+    // The rate terms refer to the SSR epoch time plus half the update interval,
+    // except for the update interval of 1 s (IGS SSR v1.00, Section 4.1)
+    if (ssr.udi[0] > 1.0)
+        {
+            orbit_time_s -= ssr.udi[0] / 2.0;
+        }
+    if (ssr.udi[1] > 1.0)
+        {
+            clock_time_s -= ssr.udi[1] / 2.0;
+        }
+    double orbit_m[3];
+    for (int i = 0; i < 3; i++)
+        {
+            orbit_m[i] = ssr.deph[i] + ssr.ddeph[i] * orbit_time_s;
+        }
+    double clock_m = ssr.dclk[0] + ssr.dclk[1] * clock_time_s + ssr.dclk[2] * clock_time_s * clock_time_s;
+    if (ssr.iod[0] == ssr.iod[2] && ssr.t0[2].time != 0 && std::fabs(timediff(time, ssr.t0[2])) < max_age_high_rate_clock_s)
+        {
+            clock_m += ssr.hrclk;
+        }
+    if (norm_rtk(orbit_m, 3) > max_orbit_correction_m || std::fabs(clock_m) > max_clock_correction_m)
+        {
+            return false;
+        }
+
+    orbit = HAS_orbit_corrections();
+    orbit.radial_m = static_cast<float>(-orbit_m[0]);
+    orbit.in_track_m = static_cast<float>(-orbit_m[1]);
+    orbit.cross_track_m = static_cast<float>(-orbit_m[2]);
+    orbit.iod = static_cast<uint16_t>(ssr.iode);
+    clock = HAS_clock_corrections();
+    clock.clock_correction_m = static_cast<float>(clock_m);
+    clock.iod = static_cast<uint16_t>(ssr.iode);
+    return true;
+}
+
+
+const HAS_obs_corrections* find_has_obs_correction(const std::map<std::string, std::map<int, HAS_obs_corrections>>& has_obs_corr,
+    char system,
+    const std::string& signal,
+    int prn,
+    bool tracking_pilot)
+{
+    for (const auto& has_signal : has_signal_candidates(system, signal, tracking_pilot))
+        {
+            const auto signal_it = has_obs_corr.find(has_signal);
+            if (signal_it == has_obs_corr.cend())
+                {
+                    continue;
+                }
+
+            const auto prn_it = signal_it->second.find(prn);
+            if (prn_it != signal_it->second.cend() && prn_it->second.code_bias_available)
+                {
+                    return &prn_it->second;
+                }
+        }
+    return nullptr;
+}
+
+
+unsigned char rtklib_obs_code(char system, const std::string& signal, int band)
+{
+    // Used for the solver's configured-frequency preflight, before tracking.
+    if (band < 0 || band >= NFREQ)
+        {
+            return CODE_NONE;
+        }
+    Gnss_Synchro synchro;
+    synchro.System = system;
+    if (signal.size() == 2)
+        {
+            std::copy_n(signal.data(), 2, synchro.Signal);
+        }
+    synchro.tracking_component = Gnss_Synchro::TrackingComponent::Data;
+    return obs2code(synchro.observation_code(), nullptr);
 }
 
 
@@ -262,7 +399,7 @@ obsd_t insert_obs_to_rtklib(obsd_t& rtklib_obs,
     rtklib_obs.LLI[band] = static_cast<unsigned char>(
         (gnss_synchro.Flag_cycle_slip || gnss_synchro.Flag_half_cycle_slip) ? 1U : 0U);
 
-    rtklib_obs.code[band] = rtklib_obs_code(gnss_synchro.System, sig_, band);
+    rtklib_obs.code[band] = obs2code(gnss_synchro.observation_code(), nullptr);
     double CN0_dB_Hz_est = gnss_synchro.CN0_dB_hz;
     if (CN0_dB_Hz_est > 63.75)
         {
@@ -324,60 +461,11 @@ obsd_t insert_obs_to_rtklib(obsd_t& rtklib_obs,
 
     rtklib_obs.rcv = 1;
 
-    if (!has_obs_corr.empty())
+    if (!has_obs_corr.empty() && rtklib_obs.code[band] != CODE_NONE)
         {
-            const HAS_obs_corrections* has_correction = nullptr;
-            const int prn = static_cast<int>(gnss_synchro.PRN);
-            switch (gnss_synchro.System)
-                {
-                case 'G':
-                    {
-                        if (sig_ == "1C")
-                            {
-                                const std::vector<std::string> signal_candidates = {"L1 C/A"};
-                                has_correction = find_has_obs_correction(has_obs_corr, signal_candidates, prn);
-                            }
-                        else if (sig_ == "2S")
-                            {
-                                const std::vector<std::string> signal_candidates = {"L2 CM", "L2 CL", "L2 CM+CL", "L2 P"};
-                                has_correction = find_has_obs_correction(has_obs_corr, signal_candidates, prn);
-                            }
-                        else if (sig_ == "L5")
-                            {
-                                const std::vector<std::string> signal_candidates = {"L5 I", "L5 Q", "L5 I + L5 Q"};
-                                has_correction = find_has_obs_correction(has_obs_corr, signal_candidates, prn);
-                            }
-                    }
-                    break;
-                case 'E':
-                    {
-                        if (sig_ == "1B")
-                            {
-                                const std::vector<std::string> signal_candidates = {"E1-B I/NAV OS", "E1-C", "E1-B + E1-C"};
-                                has_correction = find_has_obs_correction(has_obs_corr, signal_candidates, prn);
-                            }
-                        else if (sig_ == "5X")
-                            {
-                                const std::vector<std::string> signal_candidates = {"E5a-I F/NAV OS", "E5a-Q", "E5a-I+E5a-Q"};
-                                has_correction = find_has_obs_correction(has_obs_corr, signal_candidates, prn);
-                            }
-
-                        else if (sig_ == "7X")
-                            {
-                                const std::vector<std::string> signal_candidates = {"E5b-I I/NAV OS", "E5b-Q", "E5b-I+E5b-Q"};
-                                has_correction = find_has_obs_correction(has_obs_corr, signal_candidates, prn);
-                            }
-                        else if (sig_ == "E6")
-                            {
-                                const std::vector<std::string> signal_candidates = {"E6-B C/NAV HAS", "E6-C", "E6-B + E6-C"};
-                                has_correction = find_has_obs_correction(has_obs_corr, signal_candidates, prn);
-                            }
-                    }
-                    break;
-                default:
-                    break;
-                }
-
+            const HAS_obs_corrections* has_correction = find_has_obs_correction(has_obs_corr,
+                gnss_synchro.System, sig_, static_cast<int>(gnss_synchro.PRN),
+                gnss_synchro.tracking_component == Gnss_Synchro::TrackingComponent::Pilot);
             if (has_correction != nullptr)
                 {
                     rtklib_obs.P[band] += has_correction->code_bias_m;
@@ -547,7 +635,10 @@ eph_t eph_to_rtklib(const Galileo_Ephemeris& gal_eph,
     rtklib_sat.toc = gpst2time(rtklib_sat.week, toc);
     rtklib_sat.ttr = gpst2time(rtklib_sat.week, tow);
 
-    if (!orbit_correction_map.empty() && !clock_correction_map.empty())
+    // HAS corrects only the Galileo I/NAV orbit and clock (HAS SIS ICD 1.0
+    // Table 21): the F/NAV clock refers to another ionosphere-free pair
+    if (gal_eph.nav_message_type == Galileo_Nav_Message_Type::INAV &&
+        !orbit_correction_map.empty() && !clock_correction_map.empty())
         {
             int count_has_corrections = 0;
             const auto it_orbit = orbit_correction_map.find(static_cast<int>(gal_eph.PRN));
@@ -919,6 +1010,26 @@ eph_t eph_to_rtklib(const Gps_CNAV_Ephemeris& gps_cnav_eph)
     rtklib_sat.apply_has_corrections = false;
 
     return rtklib_sat;
+}
+
+
+void add_gps_cnav_iscs(eph_t& eph, const Gps_CNAV_Ephemeris& gps_cnav_eph, unsigned char first_slot_code)
+{
+    if (eph.apply_has_corrections)
+        {
+            for (auto& isc : eph.isc)
+                {
+                    isc = 0.0;
+                }
+            return;
+        }
+    if (first_slot_code != CODE_L1L && first_slot_code != CODE_L1S && first_slot_code != CODE_L1X)
+        {
+            eph.isc[0] = gps_cnav_eph.ISCL1;
+        }
+    eph.isc[1] = gps_cnav_eph.ISCL2;
+    eph.isc[2] = gps_cnav_eph.ISCL5I;
+    eph.isc[3] = gps_cnav_eph.ISCL5Q;
 }
 
 

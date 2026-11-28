@@ -340,7 +340,7 @@ double prange(const obsd_t *obs, const nav_t *nav, const double *azel,
     double ISCl1 = 0.0;
     double ISCl2 = 0.0;
     double ISCl5i = 0.0;
-    // double ISCl5q = 0.0;
+    double ISCl5q = 0.0;
     double gamma_ = 0.0;
     int i = 0;
     int j = 1;
@@ -444,7 +444,7 @@ double prange(const obsd_t *obs, const nav_t *nav, const double *azel,
             ISCl1 = getiscl1(obs->sat, nav);
             ISCl2 = getiscl2(obs->sat, nav);
             ISCl5i = getiscl5i(obs->sat, nav);
-            // ISCl5q = getiscl5q(obs->sat, nav);
+            ISCl5q = getiscl5q(obs->sat, nav);
         }
 
     // CHECK IF IT IS STILL NEEDED
@@ -483,11 +483,11 @@ double prange(const obsd_t *obs, const nav_t *nav, const double *azel,
                        combining, then remove the common TGD correction. */
                     PC = (P2 + ISCl2 - gamma_ * (P1 + ISCl1)) / (1.0 - gamma_) - P1_P2;
                 }
-            else if ((sys == SYS_GPS || sys == SYS_QZS) && obs->code[j] == CODE_L5X)
+            else if ((sys == SYS_GPS || sys == SYS_QZS) && (obs->code[j] == CODE_L5I || obs->code[j] == CODE_L5Q || obs->code[j] == CODE_L5X))
                 {
                     /* L1 C/A + L5 dual-frequency correction, IS-GPS-705 20.3.3.3.1.2.2:
                        the gamma-weighted L1 term carries ISC_L1CA, not ISC_L5I5 */
-                    PC = (P2 + ISCl5i - gamma_ * (P1 + ISCl1)) / (1.0 - gamma_) - P1_P2;
+                    PC = (P2 + (obs->code[j] == CODE_L5Q ? ISCl5q : ISCl5i) - gamma_ * (P1 + ISCl1)) / (1.0 - gamma_) - P1_P2;
                 }
             else
                 {
@@ -547,9 +547,9 @@ double prange(const obsd_t *obs, const nav_t *nav, const double *azel,
                                 {
                                     PC = P2 - P1_P2 + ISCl2;
                                 }
-                            else if (obs->code[j] == CODE_L5X)  // L5 single freq.
+                            else if ((obs->code[j] == CODE_L5I || obs->code[j] == CODE_L5Q || obs->code[j] == CODE_L5X))  // L5 single freq.
                                 {
-                                    PC = P2 - P1_P2 + ISCl5i;
+                                    PC = P2 - P1_P2 + (obs->code[j] == CODE_L5Q ? ISCl5q : ISCl5i);
                                 }
                         }
                     if (sys == SYS_BDS)
@@ -583,6 +583,49 @@ double prange(const obsd_t *obs, const nav_t *nav, const double *azel,
         } /* sbas clock based C1 */
     *var = std::pow(ERR_CBIAS, 2.0);
     return PC;
+}
+
+
+/* pseudorange of a frequency slot with code bias correction -------------------
+ * The pseudorange of one frequency slot of an observation record, with the group
+ * delay corrections that prange() applies to a satellite observed in that slot
+ * alone. A slot that prange() does not read (the second one of Galileo) has no
+ * correction in the navigation message and is returned as measured.
+ * return : pseudorange (m) (0.0: no measurement)
+ *-----------------------------------------------------------------------------*/
+double prange_slot(const obsd_t *obs, int slot, const nav_t *nav, const prcopt_t *opt)
+{
+    if (slot < 0 || slot >= NFREQ || obs->P[slot] == 0.0 || obs->code[slot] == CODE_NONE)
+        {
+            return 0.0;
+        }
+    obsd_t single = *obs;
+    for (int f = 0; f < NFREQ + NEXOBS; f++)
+        {
+            if (f != slot)
+                {
+                    single.code[f] = CODE_NONE;
+                    single.P[f] = 0.0;
+                    single.L[f] = 0.0;
+                }
+        }
+    int i = 0;
+    int j = 1;
+    prange_band_pair(&single, &i, &j);
+    if (i != slot && j != slot)
+        {
+            return obs->P[slot];
+        }
+    /* prange() gives the single-frequency corrections with any option but the
+       iono-free combination, and needs the wavelengths of its two bands */
+    if (opt->ionoopt == IONOOPT_IFLC || nav->lam[obs->sat - 1][i] == 0.0 || nav->lam[obs->sat - 1][j] == 0.0)
+        {
+            return 0.0;
+        }
+    const double azel[2] = {0.0, 0.0};
+    double var = 0.0;
+    double iono_scale = 1.0;
+    return prange(&single, nav, azel, 0, opt, &var, &iono_scale);
 }
 
 
@@ -900,6 +943,23 @@ int rescode(int iter, const obsd_t *obs, int n, const double *rs,
 }
 
 
+/* chi-square threshold (alpha=0.001) ------------------------------------------
+ * tabulated up to 100 degrees of freedom, Wilson-Hilferty approximation beyond
+ * (within 0.06 of the exact quantile) */
+static double chisqr_threshold(int dof)
+{
+    const int table_size = static_cast<int>(sizeof(CHISQR) / sizeof(CHISQR[0]));
+    if (dof <= table_size)
+        {
+            return CHISQR[dof - 1];
+        }
+    const double z = 3.090232306167813; /* standard normal quantile for 1 - alpha */
+    const double a = 2.0 / (9.0 * dof);
+    const double t = 1.0 - a + z * std::sqrt(a);
+    return dof * t * t * t;
+}
+
+
 /* validate solution ---------------------------------------------------------*/
 int valsol(const double *azel, const int *vsat, int n,
     const prcopt_t *opt, const double *v, int nv, int nx,
@@ -915,13 +975,18 @@ int valsol(const double *azel, const int *vsat, int n,
 
     /* chi-square validation of residuals */
     vv = dot(v, v, nv);
-    if (nv > nx && vv > CHISQR[nv - nx - 1])
+    if (nv > nx)
         {
-            std::snprintf(msg, PNTPOS_MSG_LEN, "chi-square error nv=%d vv=%.1f cs=%.1f", nv, vv, CHISQR[nv - nx - 1]);
-            return 0;
+            const double cs = chisqr_threshold(nv - nx);
+            if (vv > cs)
+                {
+                    std::snprintf(msg, PNTPOS_MSG_LEN, "chi-square error nv=%d vv=%.1f cs=%.1f", nv, vv, cs);
+                    return 0;
+                }
         }
-    /* large gdop check */
-    for (i = ns = 0; i < n; i++)
+    /* large gdop check. rescode() flags the first MAXOBS observations only,
+       which is also what azels[] holds */
+    for (i = ns = 0; i < n && i < MAXOBS; i++)
         {
             if (!vsat[i])
                 {
@@ -991,7 +1056,7 @@ arma::vec rough_bancroft(const arma::mat &B_pass)
             possible_pos.col(i) = r(i) * BBBe + BBBalpha;
             possible_pos(3, i) = -possible_pos(3, i);
         }
-    arma::vec abs_omc(2);
+    arma::vec abs_omc = arma::zeros<arma::vec>(2);
     for (int j = 0; j < m; j++)
         {
             for (int i = 0; i < 2; i++)
@@ -999,7 +1064,7 @@ arma::vec rough_bancroft(const arma::mat &B_pass)
                     const double c_dt = possible_pos(3, i);
                     const double calc = arma::norm(B_pass.row(j).head(3).t() - possible_pos.head_rows(3).col(i)) + c_dt;
                     const double omc = B_pass(j, 3) - calc;
-                    abs_omc(i) = std::abs(omc);
+                    abs_omc(i) += std::abs(omc);
                 }
         }
 
@@ -1052,29 +1117,48 @@ int estpos(const obsd_t *obs, int n, const double *rs, const double *dts,
     // Rough first estimation to initialize the algorithm
     if (opt->bancroft_init && (std::sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]) < 0.1))
         {
+            // Only satellites with a valid position, usable ephemeris and a
+            // pseudorange enter the solution. satposs() leaves the position of
+            // the others at zero. Pseudoranges are corrected for the satellite
+            // clock offset, which is worth up to hundreds of kilometers.
             arma::mat B = arma::mat(n, 4, arma::fill::zeros);
+            arma::uword nb = 0;
             for (i = 0; i < n; i++)
                 {
-                    B(i, 0) = rs[0 + i * 6];
-                    B(i, 1) = rs[1 + i * 6];
-                    B(i, 2) = rs[2 + i * 6];
-                    if (obs[i].code[0] != CODE_NONE)
+                    if (!satsys(obs[i].sat, nullptr) || satexclude(obs[i].sat, svh[i], opt) || norm_rtk(rs + i * 6, 3) < RE_WGS84)
                         {
-                            B(i, 3) = obs[i].P[0];
+                            continue;
                         }
-                    else if (obs[i].code[1] != CODE_NONE)
+                    double pr = 0.0;
+                    for (j = 0; j < NFREQ; j++)
                         {
-                            B(i, 3) = obs[i].P[1];
+                            if (obs[i].code[j] != CODE_NONE && obs[i].P[j] != 0.0)
+                                {
+                                    pr = obs[i].P[j];
+                                    break;
+                                }
                         }
-                    else
+                    if (pr == 0.0 || !std::isfinite(pr))
                         {
-                            B(i, 3) = obs[i].P[2];
+                            continue;
+                        }
+                    B(nb, 0) = rs[0 + i * 6];
+                    B(nb, 1) = rs[1 + i * 6];
+                    B(nb, 2) = rs[2 + i * 6];
+                    B(nb, 3) = pr + SPEED_OF_LIGHT_M_S * dts[i * 2];
+                    nb++;
+                }
+            if (nb >= 4)
+                {
+                    const arma::mat B_valid = B.head_rows(nb);
+                    const arma::vec pos = rough_bancroft(B_valid);
+                    if (pos.is_finite())
+                        {
+                            x[0] = pos(0);
+                            x[1] = pos(1);
+                            x[2] = pos(2);
                         }
                 }
-            arma::vec pos = rough_bancroft(B);
-            x[0] = pos(0);
-            x[1] = pos(1);
-            x[2] = pos(2);
         }
 
     for (i = 0; i < MAXITR; i++)
@@ -1446,6 +1530,14 @@ int pntpos(const obsd_t *obs, int n, const nav_t *nav,
         {
             std::snprintf(msg, PNTPOS_MSG_LEN, "no observation data");
             return 0;
+        }
+    if (n > MAXOBS)
+        {
+            /* the satellite status arrays (vsat, svh, and azels in valsol())
+               hold MAXOBS entries, and rescode() and resdop() stop there: the
+               observations beyond that limit are not used */
+            trace(2, "pntpos  : n=%d, only the first %d observations are used\n", n, MAXOBS);
+            n = MAXOBS;
         }
 
     trace(3, "pntpos  : tobs=%s n=%d\n", time_str(obs[0].time, 3), n);

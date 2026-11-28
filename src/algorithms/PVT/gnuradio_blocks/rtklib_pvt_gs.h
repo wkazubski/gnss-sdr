@@ -209,9 +209,11 @@ private:
     void initialize_and_apply_carrier_phase_offset();
 
     void apply_rx_clock_offset(std::map<int, Gnss_Synchro>& observables_map,
-        double rx_clock_offset_s);
+        double rx_clock_offset_s,
+        double rx_clock_drift_s_s);
 
     void update_HAS_corrections();
+    void update_SSR_corrections();
 
     void report_fixed_base_status();
 
@@ -323,6 +325,7 @@ private:
     std::string d_local_time_str;
 
     std::vector<bool> d_channel_initialized;
+    std::vector<bool> d_unknown_component_reported;
     std::vector<double> d_initial_carrier_phase_offset_estimation_rads;
 
     std::map<int, Gnss_Synchro> d_gnss_observables_map;
@@ -371,11 +374,15 @@ private:
 
     const double d_rinex_version;
     double d_rx_time;
+    double d_rx_clock_offset_t0_s;
+    double d_rx_clock_offset_t1_s;
+    double d_rinex_clock_offset_s;
     uint64_t d_local_counter_ms;
     uint64_t d_timestamp_rx_clock_offset_correction_msg_ms;
 
     const int32_t d_rinexobs_rate_ms;
     int32_t d_rtcm_MT1045_rate_ms;  // Galileo Broadcast Ephemeris
+    int32_t d_rtcm_MT1046_rate_ms;  // Galileo I/NAV Broadcast Ephemeris
     int32_t d_rtcm_MT1019_rate_ms;  // GPS Broadcast Ephemeris (orbits)
     int32_t d_rtcm_MT1020_rate_ms;  // GLONASS Broadcast Ephemeris (orbits)
     int32_t d_rtcm_MT1077_rate_ms;  // The type 7 Multiple Signal Message format for the USA’s GPS system, popular
@@ -416,7 +423,9 @@ private:
     const bool d_flag_monitor_ephemeris_enabled;
     const bool d_show_local_time_zone;
     const bool d_enable_rx_clock_correction;
+    bool d_round_rx_clock_offset_to_ns;  // RINEX 2.11 reports the applied receiver clock offset in nanoseconds
     const bool d_ntrip_client_enabled;
+    const bool d_ntrip_ssr_corrections;
     bool d_enable_has_messages;
     const bool d_an_printer_enabled;
     bool d_log_timetag;

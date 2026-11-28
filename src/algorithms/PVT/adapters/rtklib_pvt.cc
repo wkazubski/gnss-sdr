@@ -16,7 +16,7 @@
 
 
 #include "rtklib_pvt.h"
-#include "MATH_CONSTANTS.h"            // for D2R
+#include "GNSS_MATH_CONSTANTS.h"       // for D2R
 #include "SBAS_L1.h"                   // for SBAS PRN limits
 #include "configuration_interface.h"   // for ConfigurationInterface
 #include "galileo_almanac.h"           // for Galileo_Almanac
@@ -38,6 +38,9 @@
 #include <cstdlib>                     // for getenv
 #include <iostream>                    // for std::cout
 #include <stdexcept>                   // for invalid_argument
+#include <string>                      // for std::string, std::to_string
+#include <utility>                     // for std::pair
+#include <vector>                      // for std::vector
 #if USE_GLOG_AND_GFLAGS
 #include <glog/logging.h>
 #else
@@ -57,6 +60,69 @@ namespace bc = boost::integer;
 #endif
 
 using namespace std::string_literals;
+
+namespace
+{
+// Finds the tracking component (data or pilot) that the channels of each signal
+// with both are set to measure, so that the RINEX header only declares the
+// observation types that the receiver can produce. It follows the role
+// resolution of GNSSBlockFactory (Tracking_<signal><channel> when that role
+// has an implementation, Tracking_<signal> otherwise) and the track_pilot
+// default of the tracking adapters. Rinex_Printer covers a mismatch by adding
+// the components it finds in the measurements when it writes the header.
+void get_tracked_components(const ConfigurationInterface* configuration, uint32_t& data_signals, uint32_t& pilot_signals)
+{
+    const std::vector<std::pair<uint32_t, std::string>> signals_with_pilot = {
+        {GPS_L5, "L5"},
+        {GPS_L1C, "1S"},
+        {GAL_1B, "1B"},
+        {GAL_E5a, "5X"},
+        {GAL_E5b, "7X"},
+        {GAL_E6, "E6"},
+        {BDS_B1C, "1D"},
+        {BDS_B2A, "5D"},
+        {QZS_J5, "J5"}};
+
+    int32_t total_channels = 0;
+    for (const std::string signal : {"1C", "1S", "2S", "L5", "1B", "5X", "7X", "E6", "1G", "2G", "B1", "B3", "1D", "5D", "J1", "J5", "S1"})
+        {
+            total_channels += std::max(configuration->property("Channels_" + signal + ".count", 0), 0);
+        }
+
+    data_signals = 0U;
+    pilot_signals = 0U;
+    const auto add_role = [&](const std::string& role, uint32_t flag) {
+        const std::string implementation = configuration->property(role + ".implementation", std::string(""));
+        // the TCP connector tracking only tracks E1B
+        const bool track_pilot = implementation != "Galileo_E1_TCP_CONNECTOR_Tracking" && configuration->property(role + ".track_pilot", true);
+        (track_pilot ? pilot_signals : data_signals) |= flag;
+    };
+
+    for (const auto& signal : signals_with_pilot)
+        {
+            const int32_t signal_channels = configuration->property("Channels_" + signal.second + ".count", 0);
+            if (signal_channels <= 0)
+                {
+                    continue;
+                }
+            int32_t channels_with_own_role = 0;
+            for (int32_t channel = 0; channel < total_channels; channel++)
+                {
+                    const std::string role = "Tracking_" + signal.second + std::to_string(channel);
+                    if (configuration->is_present(role + ".implementation"))
+                        {
+                            add_role(role, signal.first);
+                            channels_with_own_role++;
+                        }
+                }
+            if (channels_with_own_role < signal_channels)
+                {
+                    add_role("Tracking_" + signal.second, signal.first);
+                }
+        }
+}
+}  // namespace
+
 
 Rtklib_Pvt::Rtklib_Pvt(const ConfigurationInterface* configuration,
     const std::string& role,
@@ -162,6 +228,7 @@ Rtklib_Pvt::Rtklib_Pvt(const ConfigurationInterface* configuration,
     const int rtcm_MT1019_rate_ms = bc::lcm(configuration->property(role + ".rtcm_MT1019_rate_ms", 5000), pvt_output_parameters.output_rate_ms);
     const int rtcm_MT1020_rate_ms = bc::lcm(configuration->property(role + ".rtcm_MT1020_rate_ms", 5000), pvt_output_parameters.output_rate_ms);
     const int rtcm_MT1045_rate_ms = bc::lcm(configuration->property(role + ".rtcm_MT1045_rate_ms", 5000), pvt_output_parameters.output_rate_ms);
+    const int rtcm_MT1046_rate_ms = bc::lcm(configuration->property(role + ".rtcm_MT1046_rate_ms", rtcm_MT1045_rate_ms), pvt_output_parameters.output_rate_ms);
     const int rtcm_MSM_rate_ms = bc::lcm(configuration->property(role + ".rtcm_MSM_rate_ms", 1000), pvt_output_parameters.output_rate_ms);
     const int rtcm_MT1077_rate_ms = bc::lcm(configuration->property(role + ".rtcm_MT1077_rate_ms", rtcm_MSM_rate_ms), pvt_output_parameters.output_rate_ms);
     const int rtcm_MT1087_rate_ms = bc::lcm(configuration->property(role + ".rtcm_MT1087_rate_ms", rtcm_MSM_rate_ms), pvt_output_parameters.output_rate_ms);
@@ -170,6 +237,7 @@ Rtklib_Pvt::Rtklib_Pvt(const ConfigurationInterface* configuration,
     pvt_output_parameters.rtcm_msg_rate_ms[1019] = rtcm_MT1019_rate_ms;
     pvt_output_parameters.rtcm_msg_rate_ms[1020] = rtcm_MT1020_rate_ms;
     pvt_output_parameters.rtcm_msg_rate_ms[1045] = rtcm_MT1045_rate_ms;
+    pvt_output_parameters.rtcm_msg_rate_ms[1046] = rtcm_MT1046_rate_ms;
     for (int k = 1071; k < 1078; k++)  // All GPS MSM
         {
             pvt_output_parameters.rtcm_msg_rate_ms[k] = rtcm_MT1077_rate_ms;
@@ -275,6 +343,7 @@ Rtklib_Pvt::Rtklib_Pvt(const ConfigurationInterface* configuration,
 
     const Signal_Enabled_Flags signal_enabled_flags(configuration);
     pvt_output_parameters.signal_enabled_flags = signal_enabled_flags.flags;
+    get_tracked_components(configuration, pvt_output_parameters.data_component_signals, pvt_output_parameters.pilot_component_signals);
 
     // RTKLIB PVT solver options
     // Settings 1
@@ -318,11 +387,34 @@ Rtklib_Pvt::Rtklib_Pvt(const ConfigurationInterface* configuration,
     // Single-band sets run single-frequency RTK.
     const bool ntrip_valid_channel_set = ntrip_rtk_valid_channel_set(signal_enabled_flags);
 
-    if (pvt_output_parameters.ntrip_client_enabled)
+    // An NTRIP stream gives the observations of a base station to the relative
+    // positioning modes, or State Space Representation (SSR) corrections to the
+    // broadcast orbits and clocks to the PPP modes
+    pvt_output_parameters.ntrip_ssr_corrections = pvt_output_parameters.ntrip_client_enabled &&
+                                                  (positioning_mode == PMODE_PPP_STATIC || positioning_mode == PMODE_PPP_KINEMA);
+    if (pvt_output_parameters.ntrip_ssr_corrections)
+        {
+            // SSR corrections change more slowly than the observations of a base station
+            pvt_output_parameters.ntrip_max_correction_age_s = configuration->property(role + ".ntrip_max_correction_age_s", 90.0);
+            const std::string ssr_reference_point = configuration->property(role + ".ssr_reference_point", std::string("Primary_Frequency"));
+            if (ssr_reference_point == "Navigation_Message")
+                {
+                    pvt_output_parameters.ssr_reference_point = 1;
+                }
+            else if (ssr_reference_point == "Center_Of_Mass")
+                {
+                    pvt_output_parameters.ssr_reference_point = 2;
+                }
+            else if (ssr_reference_point != "Primary_Frequency")
+                {
+                    LOG(WARNING) << "Bad specification of " << role << ".ssr_reference_point (" << ssr_reference_point << "). Possible values: Primary_Frequency / Navigation_Message / Center_Of_Mass. Setting it to Primary_Frequency";
+                }
+        }
+    if (pvt_output_parameters.ntrip_client_enabled && !pvt_output_parameters.ntrip_ssr_corrections)
         {
             if (positioning_mode != PMODE_STATIC && positioning_mode != PMODE_KINEMA)
                 {
-                    throw std::invalid_argument(role + ".ntrip_client_enabled requires positioning_mode=Static or positioning_mode=Kinematic");
+                    throw std::invalid_argument(role + ".ntrip_client_enabled requires positioning_mode=Static or positioning_mode=Kinematic, with the stream of a base station, or PPP_Static or PPP_Kinematic, with a stream of SSR corrections");
                 }
             if (!ntrip_valid_channel_set)
                 {
@@ -365,7 +457,7 @@ Rtklib_Pvt::Rtklib_Pvt(const ConfigurationInterface* configuration,
             // warn user and set the default
             number_of_frequencies = num_bands;
         }
-    if (pvt_output_parameters.ntrip_client_enabled)
+    if (pvt_output_parameters.ntrip_client_enabled && !pvt_output_parameters.ntrip_ssr_corrections)
         {
             // The slot count is fully determined by the channel set (see the
             // slot column of ntrip_rtk_signals()): single-band sets run on the
@@ -498,15 +590,18 @@ Rtklib_Pvt::Rtklib_Pvt(const ConfigurationInterface* configuration,
         }
 
     /* RTKLIB positioning options */
-    int sat_PCV = 0; /*  Set whether the satellite antenna PCV (phase center variation) model is used or not. This feature requires a Satellite Antenna PCV File. */
-    int rec_PCV = 0; /*  Set whether the receiver antenna PCV (phase center variation) model is used or not. This feature requires a Receiver Antenna PCV File. */
+    /* Satellite and receiver antenna models. The solver enables them if it reads the antenna calibrations (see antex_file and antenna_type below). */
+    const int sat_PCV = 0;
+    const int rec_PCV = 0;
 
     /* Set whether the phase windup correction for PPP modes is applied or not. Only applicable to PPP‐* modes.*/
     const int phwindup = configuration->property(role + ".phwindup", 0);
 
-    /* Set whether the GPS Block IIA satellites in eclipse are excluded or not.
-    The eclipsing Block IIA satellites often degrade the PPP solutions due to unpredicted behavior of yaw‐attitude. Only applicable to PPP‐* modes.*/
-    const int reject_GPS_IIA = configuration->property(role + ".reject_GPS_IIA", 0);
+    /* Set whether the satellites in eclipse are excluded or not. Only applicable to PPP‐* modes.
+    The eclipsing GPS Block IIA satellites often degrade the PPP solutions due to unpredicted behavior of yaw‐attitude.
+    RTKLIB limits the exclusion to them when it knows the type of each satellite. The receiver does not hand
+    that type over, so every satellite in the shadow of the Earth is excluded, whatever its system. */
+    const int reject_GPS_IIA = configuration->property(role + ".reject_GPS_IIA", 1);
 
     /* Set whether RAIM (receiver autonomous integrity monitoring) FDE (fault detection and exclusion) feature is enabled or not.
     In case of RAIM FDE enabled, a satellite is excluded if SSE (sum of squared errors) of residuals is over a threshold.
@@ -514,6 +609,35 @@ Rtklib_Pvt::Rtklib_Pvt(const ConfigurationInterface* configuration,
     const int raim_fde = configuration->property(role + ".raim_fde", 0);
 
     const int earth_tide = configuration->property(role + ".earth_tide", 0);
+
+    /* Antenna models, applied in the PPP modes. The ANTEX file (version 1.4 or 2.0) has the phase center offsets and variations
+    of the satellite antennas and, for the type given in antenna_type, of the receiver antenna, which can also be in a file of
+    its own. ANTEX 2.0 identifies the satellites by their SVN, so their antennas also need the IGS satellite metadata file.
+    The antenna delta is the position of the antenna reference point with respect to the marker, for which the position is
+    then computed. */
+    pvt_output_parameters.antex_file = configuration->property(role + ".antex_file", pvt_output_parameters.antex_file);
+    pvt_output_parameters.receiver_antex_file = configuration->property(role + ".receiver_antex_file", pvt_output_parameters.receiver_antex_file);
+    pvt_output_parameters.satellite_metadata_file = configuration->property(role + ".satellite_metadata_file", pvt_output_parameters.satellite_metadata_file);
+    pvt_output_parameters.antenna_type = configuration->property(role + ".antenna_type", pvt_output_parameters.antenna_type);
+    pvt_output_parameters.antenna_delta_east_m = configuration->property(role + ".antenna_delta_east_m", pvt_output_parameters.antenna_delta_east_m);
+    pvt_output_parameters.antenna_delta_north_m = configuration->property(role + ".antenna_delta_north_m", pvt_output_parameters.antenna_delta_north_m);
+    pvt_output_parameters.antenna_delta_up_m = configuration->property(role + ".antenna_delta_up_m", pvt_output_parameters.antenna_delta_up_m);
+    const bool antenna_models_requested = !pvt_output_parameters.antex_file.empty() || !pvt_output_parameters.receiver_antex_file.empty() ||
+                                          !pvt_output_parameters.satellite_metadata_file.empty() || !pvt_output_parameters.antenna_type.empty() ||
+                                          pvt_output_parameters.antenna_delta_east_m != 0.0 || pvt_output_parameters.antenna_delta_north_m != 0.0 ||
+                                          pvt_output_parameters.antenna_delta_up_m != 0.0;
+    const bool ppp_mode = positioning_mode == PMODE_PPP_STATIC || positioning_mode == PMODE_PPP_KINEMA;
+    if (antenna_models_requested && !ppp_mode)
+        {
+            LOG(WARNING) << "The antenna options (" << role << ".antex_file, .receiver_antex_file, .satellite_metadata_file, .antenna_type and .antenna_delta_*_m) only apply with positioning_mode=PPP_Static or PPP_Kinematic. They are ignored.";
+        }
+    if (pvt_output_parameters.ntrip_ssr_corrections && pvt_output_parameters.ssr_reference_point == 2 && pvt_output_parameters.antex_file.empty())
+        {
+            LOG(WARNING) << role << ".ssr_reference_point=Center_Of_Mass requires the offsets of the satellite antennas (" << role << ".antex_file). Without them, the corrected orbits are taken as those of the antenna phase centers.";
+        }
+    const double antenna_delta_east_m = ppp_mode ? pvt_output_parameters.antenna_delta_east_m : 0.0;
+    const double antenna_delta_north_m = ppp_mode ? pvt_output_parameters.antenna_delta_north_m : 0.0;
+    const double antenna_delta_up_m = ppp_mode ? pvt_output_parameters.antenna_delta_up_m : 0.0;
 
     int nsys = 0;
     if (signal_enabled_flags.check_any_enabled(GPS_1C, GPS_2S, GPS_L5, GPS_L1C))
@@ -544,7 +668,7 @@ Rtklib_Pvt::Rtklib_Pvt(const ConfigurationInterface* configuration,
             LOG(WARNING) << "Erroneous Navigation System. Setting to default value of (0:none)";
             navigation_system = nsys;
         }
-    if (pvt_output_parameters.ntrip_client_enabled)
+    if (pvt_output_parameters.ntrip_client_enabled && !pvt_output_parameters.ntrip_ssr_corrections)
         {
             const int expected_navigation_system = ntrip_rtk_navigation_systems(signal_enabled_flags);
             if (navigation_system != expected_navigation_system)
@@ -639,7 +763,11 @@ Rtklib_Pvt::Rtklib_Pvt(const ConfigurationInterface* configuration,
     const double sigma_bias = configuration->property(role + ".sigma_bias", 1e-4); /* Set the process noise standard deviation of carrier‐phase
                                                                                 bias (ambiguity) (cycle/sqrt(s)) */
 
-    const double sigma_iono = configuration->property(role + ".sigma_iono", 1e-3); /* Set the process noise standard deviation of vertical ionospheric delay per 10 km baseline (m/sqrt(s)). */
+    /* Set the process noise standard deviation of vertical ionospheric delay per 10 km baseline (m/sqrt(s)). In the PPP modes
+    with iono_model=Estimate_STEC, it is the one of the slant ionospheric delay of each satellite, with the default of the
+    Galileo HAS Reference User Algorithm, which suggests down to 0.005 for a quiet ionosphere at middle latitudes */
+    const bool ppp_iono_estimation = iono_model == IONOOPT_EST && (positioning_mode == PMODE_PPP_STATIC || positioning_mode == PMODE_PPP_KINEMA);
+    const double sigma_iono = configuration->property(role + ".sigma_iono", ppp_iono_estimation ? 0.1 : 1e-3);
 
     const double sigma_trop = configuration->property(role + ".sigma_trop", 1e-4); /* Set the process noise standard deviation of zenith tropospheric delay (m/sqrt(s)). */
 
@@ -678,8 +806,9 @@ Rtklib_Pvt::Rtklib_Pvt(const ConfigurationInterface* configuration,
     const bool estimate_qzss_isb = configuration->property(role + ".estimate_qzss_isb", false); /* estimate a separate QZS-GPS inter-system bias in single-point positioning. It requires one extra satellite in mixed GPS+QZSS epochs, so keep disabled under degraded visibility. */
 
     snrmask_t snrmask = {{}, {{}, {}}};
-    const double max_time_difference_s = pvt_output_parameters.ntrip_client_enabled ? pvt_output_parameters.ntrip_max_correction_age_s : 30.0;
-    const int output_single_on_outage = (!pvt_output_parameters.ntrip_client_enabled || pvt_output_parameters.ntrip_fallback_to_single) ? 1 : 0;
+    const bool ntrip_base_station = pvt_output_parameters.ntrip_client_enabled && !pvt_output_parameters.ntrip_ssr_corrections;
+    const double max_time_difference_s = ntrip_base_station ? pvt_output_parameters.ntrip_max_correction_age_s : 30.0;
+    const int output_single_on_outage = (!ntrip_base_station || pvt_output_parameters.ntrip_fallback_to_single) ? 1 : 0;
 
     prcopt_t rtklib_configuration_options = {
         positioning_mode,                                                                  /* positioning mode (PMODE_XXX) see src/algorithms/libs/rtklib/rtklib.h */
@@ -727,7 +856,7 @@ Rtklib_Pvt::Rtklib_Pvt(const ConfigurationInterface* configuration,
         {},                                                                                     /* double ru[3]  rover position for fixed mode {x,y,z} (ecef) (m) */
         {},                                                                                     /* double rb[3]  base position for relative mode {x,y,z} (ecef) (m) */
         {"", ""},                                                                               /* char anttype[2][MAXANT]  antenna types {rover,base}  */
-        {{}, {}},                                                                               /* double antdel[2][3]   antenna delta {{rov_e,rov_n,rov_u},{ref_e,ref_n,ref_u}} */
+        {{antenna_delta_east_m, antenna_delta_north_m, antenna_delta_up_m}, {}},                /* double antdel[2][3]   antenna delta {{rov_e,rov_n,rov_u},{ref_e,ref_n,ref_u}} */
         {},                                                                                     /* pcv_t pcvr[2]   receiver antenna parameters {rov,base} */
         {},                                                                                     /* unsigned char exsats[MAXSAT]  excluded satellites (1:excluded, 2:included) */
         0,                                                                                      /* max averaging epoches */

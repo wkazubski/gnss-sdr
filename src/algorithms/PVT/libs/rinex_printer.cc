@@ -69,7 +69,9 @@
 
 namespace
 {
-using Constellation_Observables_Map = std::map<char, std::map<uint32_t, std::map<signal_flag, Gnss_Synchro>>>;
+using Observation_Key = std::pair<signal_flag, std::string>;
+using Observation_Schema = std::map<char, std::set<Observation_Key>>;
+using Constellation_Observables_Map = std::map<char, std::map<uint32_t, std::map<Observation_Key, Gnss_Synchro>>>;
 
 const std::unordered_map<std::string, char> satelliteSystem = {
     {"GPS", 'G'},
@@ -125,6 +127,14 @@ std::string signal_flag_to_string(signal_flag flag)
 }
 
 
+// Galileo E6 carries no ephemeris: a receiver with no other Galileo signal
+// never gets one
+bool galileo_ephemeris_expected(const Signal_Enabled_Flags& flags)
+{
+    return flags.check_any_enabled(GAL_1B, GAL_E5a, GAL_E5b);
+}
+
+
 std::map<std::string, signal_flag> string_to_signal_flag_map()
 {
     std::map<std::string, signal_flag> convertion_map;
@@ -145,22 +155,85 @@ signal_flag string_to_signal_flag(const std::string& signal_str)
 }
 
 
-std::map<char, std::set<signal_flag>> get_constel_signal_flags(const Signal_Enabled_Flags& flags)
+// Observation code of a measurement in the requested RINEX version. RINEX 3.02
+// names BeiDou B1I as 1I, and has no code for QZSS L1 C/B, which stays in the
+// L1 C/A columns there.
+std::string rinex_observation_code(const Gnss_Synchro& synchro, signal_flag flag, int version)
 {
-    std::map<char, std::set<signal_flag>> constel_signal_flags;
-
-    for (const auto& it : std::map<char, std::set<signal_flag>>{{'G', {GPS_1C, GPS_2S, GPS_L5, GPS_L1C}}, {'E', {GAL_1B, GAL_E5a, GAL_E5b, GAL_E6}}, {'R', {GLO_1G, GLO_2G}}, {'C', {BDS_B1, BDS_B3, BDS_B1C, BDS_B2A}}, {'J', {QZS_J1, QZS_J5}}})
+    std::string code = synchro.observation_code();
+    if (version == 3)
         {
-            for (const auto flag : it.second)
+            if (flag == BDS_B1)
                 {
-                    if (flags.check_any_enabled(flag))
+                    code = "1I";
+                }
+            else if (flag == QZS_J1 && code == "1E")
+                {
+                    code = "1C";
+                }
+        }
+    return code;
+}
+
+
+Observation_Schema get_observation_schema(const Signal_Enabled_Flags& flags, int version, uint32_t data_signals, uint32_t pilot_signals)
+{
+    Observation_Schema schema;
+    for (const auto& constellation : std::map<char, std::set<signal_flag>>{{'G', {GPS_1C, GPS_2S, GPS_L5, GPS_L1C}}, {'E', {GAL_1B, GAL_E5a, GAL_E5b, GAL_E6}}, {'R', {GLO_1G, GLO_2G}}, {'C', {BDS_B1, BDS_B3, BDS_B1C, BDS_B2A}}, {'J', {QZS_J1, QZS_J5}}})
+        {
+            for (const auto flag : constellation.second)
+                {
+                    if (!flags.check_any_enabled(flag))
                         {
-                            constel_signal_flags[it.first].insert(flag);
+                            continue;
+                        }
+                    Gnss_Synchro synchro;
+                    synchro.System = constellation.first;
+                    const auto signal = signal_flag_to_string(flag);
+                    std::copy_n(signal.data(), 2, synchro.Signal);
+                    // Reserve the components that the channels of this signal can
+                    // measure: channels may start late, and data and pilot tracking
+                    // may coexist. Both when nothing is known about the signal.
+                    const bool any_known = ((data_signals | pilot_signals) & flag) != 0U;
+                    for (const auto component : {Gnss_Synchro::TrackingComponent::Data, Gnss_Synchro::TrackingComponent::Pilot})
+                        {
+                            const uint32_t component_signals = component == Gnss_Synchro::TrackingComponent::Data ? data_signals : pilot_signals;
+                            if (any_known && (component_signals & flag) == 0U)
+                                {
+                                    continue;
+                                }
+                            synchro.tracking_component = component;
+                            schema[constellation.first].emplace(flag, rinex_observation_code(synchro, flag, version));
+                        }
+                    if (flag == QZS_J1 && version == 4)
+                        {
+                            // L1 C/B, which some satellites broadcast instead of L1 C/A
+                            schema[constellation.first].emplace(flag, "1E");
                         }
                 }
         }
+    return schema;
+}
 
-    return constel_signal_flags;
+// Reference signal of each band for the carrier phase alignment (RINEX 3.02,
+// Table A19). GPS L2C is not one: the reference of the L2 band is L2 P(Y).
+bool is_phase_reference_signal(char system, const std::string& code)
+{
+    switch (system)
+        {
+        case 'G':
+            return code == "1C" || code == "5I";
+        case 'E':
+            return code == "1B" || code == "5I" || code == "7I" || code == "6B";
+        case 'R':
+            return code == "1C" || code == "2C";
+        case 'C':
+            return code == "1I" || code == "6I";
+        case 'J':
+            return code == "1C" || code == "5I";
+        default:
+            return false;
+        }
 }
 
 
@@ -371,55 +444,48 @@ int32_t expand_truncated_week(int32_t week, int32_t reference_week, int32_t modu
 
 
 Constellation_Observables_Map get_constellation_observables_map(
-    const std::map<char, std::set<signal_flag>>& constel_signal_flags,
-    const std::map<int32_t, Gnss_Synchro>& observables)
+    const Observation_Schema& schema,
+    const std::map<int32_t, Gnss_Synchro>& observables,
+    int version,
+    std::set<std::string>& undeclared_codes_reported)
 {
-    Constellation_Observables_Map constel_observables;
-
-    // Create an entry for each constellation
-    for (const auto& it : constel_signal_flags)
+    Constellation_Observables_Map result;
+    for (const auto& constellation : schema)
         {
-            constel_observables[it.first] = {};
+            result[constellation.first] = {};
         }
-
-    for (const auto& observables_iter : observables)
+    for (const auto& entry : observables)
         {
-            // Find active signals for observable constellation
-            const auto& signal_flags_it = constel_signal_flags.find(observables_iter.second.System);
-
-            if (signal_flags_it != constel_signal_flags.end())
+            const auto& synchro = entry.second;
+            const auto constellation = schema.find(synchro.System);
+            if (constellation == schema.end() || synchro.observation_code()[0] == '\0')
                 {
-                    // Find if the observable signal is active
-                    const auto signal_flag = string_to_signal_flag(observables_iter.second.Signal);
-                    if (signal_flags_it->second.find(signal_flag) != signal_flags_it->second.end())
+                    continue;
+                }
+            const auto flag = string_to_signal_flag(std::string(synchro.Signal, 2));
+            const Observation_Key key(flag, rinex_observation_code(synchro, flag, version));
+            if (constellation->second.count(key) == 0)
+                {
+                    const std::string code = std::string(1, synchro.System) + " " + key.second;
+                    if (undeclared_codes_reported.insert(code).second)
                         {
-                            // Create an entry for the Constellation / PRN if it doesn't exist
-                            auto& signal_obs_map = constel_observables[observables_iter.second.System][observables_iter.second.PRN];
-
-                            // Check if the signal entry exist
-                            const auto& signal_obs_it = signal_obs_map.find(signal_flag);
-
-                            // If it doesn't, it's the first one and we create an entry for each active signal, otherwise just update
-                            if (signal_obs_it == signal_obs_map.end())
-                                {
-                                    for (const auto cosntel_signal_flag : signal_flags_it->second)
-                                        {
-                                            signal_obs_map[cosntel_signal_flag] = Gnss_Synchro{};
-                                        }
-
-                                    signal_obs_map[signal_flag] = observables_iter.second;
-                                }
-                            else
-                                {
-                                    signal_obs_it->second = observables_iter.second;
-                                }
+                            LOG(WARNING) << "RINEX: " << code << " measurements are left out of the observation file, "
+                                         << "whose header does not declare that observation code";
+                        }
+                    continue;
+                }
+            auto& satellite = result[synchro.System][synchro.PRN];
+            if (satellite.empty())
+                {
+                    for (const auto& column : constellation->second)
+                        {
+                            satellite.emplace(column, Gnss_Synchro{});
                         }
                 }
+            satellite[key] = synchro;
         }
-
-    return constel_observables;
+    return result;
 }
-
 
 std::map<std::string, std::string> getObservationCodes()
 {
@@ -1788,7 +1854,8 @@ void write_two_digits_string(const std::string& two_digit_string, bool remove_le
 void add_svclk_to_line(const boost::posix_time::ptime& system_time, bool log_seconds, int version, std::string& line)
 {
     const std::string timestring = boost::posix_time::to_iso_string(system_time);
-    const std::string year(timestring, 0, 4);
+    // RINEX 2.11 writes two-digit years
+    const std::string year = (version == 2) ? std::string(timestring, 2, 2) : std::string(timestring, 0, 4);
     const std::string month(timestring, 4, 2);
     const std::string day(timestring, 6, 2);
     const std::string hour(timestring, 9, 2);
@@ -1818,7 +1885,9 @@ void add_svclk_to_line(const boost::posix_time::ptime& system_time, bool log_sec
 std::string get_obs_epoch_record_lines(const boost::posix_time::ptime& system_time, double seconds, int version)
 {
     // -------- EPOCH record
-    std::string line = std::string(1, '>');
+    // RINEX 2.11: 1X,I2.2,4(1X,I2),F11.7,2X,I1
+    // RINEX 3.02 and 4.02: A1,1X,I4,4(1X,I2.2),F11.7,2X,I1
+    std::string line = (version == 2) ? std::string() : std::string(1, '>');
 
     // double utc_t = nav_msg.utc_time(nav_msg.sv_clock_correction(obs_time));
     // const double gps_t = eph.sv_clock_correction(obs_time);
@@ -2313,107 +2382,6 @@ void add_wavelength(std::fstream& out)
 }
 
 
-void add_obs_sys_obs_type(std::fstream& out,
-    const std::string& constellation,
-    const Signal_Enabled_Flags& flags,
-    const std::map<std::string, std::string>& observationType,
-    const std::map<std::string, std::string>& observationCode,
-    const std::map<uint32_t, std::string>& signal_to_code_map)
-{
-    std::vector<std::string> obsCodes;
-    uint32_t number_of_observations = 0;
-
-    for (const auto& it : signal_to_code_map)
-        {
-            if (flags.check_any_enabled(it.first))
-                {
-                    obsCodes.emplace_back(observationCode.at(it.second));
-                    number_of_observations += 4;
-                }
-        }
-
-    const auto& sys_char = satelliteSystem.at(constellation);
-    add_obs_sys_obs_type(out, sys_char, number_of_observations, observationType, obsCodes);
-}
-
-
-void add_obs_sys_obs_type_gps(std::fstream& out,
-    const Signal_Enabled_Flags& flags,
-    const std::map<std::string, std::string>& observationType,
-    const std::map<std::string, std::string>& observationCode)
-{
-    const std::map<uint32_t, std::string> signal_to_code_map = {
-        {GPS_1C, "GPS_L1_CA"},
-        {GPS_2S, "GPS_L2_L2CM"},
-        {GPS_L5, "GPS_L5_Q"},
-        {GPS_L1C, "GPS_L1C_P"},  // Code and carrier are tracked on the L1C pilot
-    };
-
-    add_obs_sys_obs_type(out, "GPS", flags, observationType, observationCode, signal_to_code_map);
-}
-
-
-void add_obs_sys_obs_type_galileo(std::fstream& out,
-    const Signal_Enabled_Flags& flags,
-    const std::map<std::string, std::string>& observationType,
-    const std::map<std::string, std::string>& observationCode)
-{
-    const std::map<uint32_t, std::string> signal_to_code_map = {
-        {GAL_1B, "GALILEO_E1_B"},
-        {GAL_E5a, "GALILEO_E5a_IQ"},
-        {GAL_E5b, "GALILEO_E5b_IQ"},
-        {GAL_E6, "GALILEO_E56_B"},
-    };
-
-    add_obs_sys_obs_type(out, "Galileo", flags, observationType, observationCode, signal_to_code_map);
-}
-
-
-void add_obs_sys_obs_type_glonass(std::fstream& out,
-    const Signal_Enabled_Flags& flags,
-    const std::map<std::string, std::string>& observationType,
-    const std::map<std::string, std::string>& observationCode)
-{
-    const std::map<uint32_t, std::string> signal_to_code_map = {
-        {GLO_1G, "GLONASS_G1_CA"},
-        {GLO_2G, "GLONASS_G2_CA"},
-    };
-
-    add_obs_sys_obs_type(out, "GLONASS", flags, observationType, observationCode, signal_to_code_map);
-}
-
-
-void add_obs_sys_obs_type_beidou(std::fstream& out,
-    const Signal_Enabled_Flags& flags,
-    const std::map<std::string, std::string>& observationType,
-    const std::map<std::string, std::string>& observationCode,
-    int version)
-{
-    const std::map<uint32_t, std::string> signal_to_code_map = {
-        {BDS_B1, version == 4 ? "BEIDOU_B1_I_RINEX4" : "BEIDOU_B1_I"},
-        {BDS_B1C, "BEIDOU_B1C_D"},
-        {BDS_B2A, "BEIDOU_B2A_D"},
-        {BDS_B3, "BEIDOU_B3_I"},
-    };
-
-    add_obs_sys_obs_type(out, "Beidou", flags, observationType, observationCode, signal_to_code_map);
-}
-
-
-void add_obs_sys_obs_type_qzss(std::fstream& out,
-    const Signal_Enabled_Flags& flags,
-    const std::map<std::string, std::string>& observationType,
-    const std::map<std::string, std::string>& observationCode)
-{
-    const std::map<uint32_t, std::string> signal_to_code_map = {
-        {QZS_J1, "QZSS_L1_CA"},
-        {QZS_J5, "QZSS_L5_I"},
-    };
-
-    add_obs_sys_obs_type(out, "QZSS", flags, observationType, observationCode, signal_to_code_map);
-}
-
-
 void add_obs_sys_obs_type_v2(std::fstream& out,
     const std::string& codeKey,
     const std::map<std::string, std::string>& observationType,
@@ -2517,7 +2485,7 @@ void add_obs_glonass_code_phase_bias(std::fstream& out,
 }
 
 
-void add_obs_epoch_record(std::fstream& out, const boost::posix_time::ptime& system_time, double seconds, int version, const Constellation_Observables_Map& constel_observables)
+void add_obs_epoch_record(std::fstream& out, const boost::posix_time::ptime& system_time, double seconds, int version, const Constellation_Observables_Map& constel_observables, double receiver_clock_offset_s)
 {
     std::string line = get_obs_epoch_record_lines(system_time, seconds, version);
 
@@ -2530,23 +2498,62 @@ void add_obs_epoch_record(std::fstream& out, const boost::posix_time::ptime& sys
 
     line += rightJustify(std::to_string(number_satellites), 3);
 
-    // Receiver clock offset (optional)
-    // line += rightJustify(asString(clockOffset, 12), 15);
+    // Receiver clock offset (optional): F12.9 in RINEX 2.11, F15.12 in RINEX
+    // 3.02 and 4.02. Left blank if it is not available or does not fit
+    const std::string::size_type offset_width = (version == 2) ? 12 : 15;
+    std::string offset;
+    if (std::isfinite(receiver_clock_offset_s))
+        {
+            offset = asString(receiver_clock_offset_s, (version == 2) ? 9 : 12);
+            if (offset.size() > offset_width)
+                {
+                    offset.clear();
+                }
+        }
 
     if (version == 2)
         {
+            // List of satellites, 12(A1,I2) per line, with the receiver clock
+            // offset closing the first line. Continuation lines: 32X,12(A1,I2)
+            std::vector<std::string> lines;
+            int32_t satellites_in_line = 0;
             for (const auto& it : constel_observables)
                 {
                     for (const auto& observables_iter : it.second)
                         {
+                            if (satellites_in_line == 12)
+                                {
+                                    lines.push_back(line);
+                                    line = std::string(32, ' ');
+                                    satellites_in_line = 0;
+                                }
                             line += it.first;
                             if (static_cast<int32_t>(observables_iter.first) < 10)
                                 {
                                     line += std::string(1, '0');
                                 }
                             line += std::to_string(static_cast<int32_t>(observables_iter.first));
+                            satellites_in_line++;
                         }
                 }
+            lines.push_back(line);
+            if (!offset.empty())
+                {
+                    lines.front().resize(68, ' ');
+                    lines.front() += rightJustify(offset, offset_width);
+                }
+            for (auto& epoch_line : lines)
+                {
+                    epoch_line.resize(80, ' ');
+                    out << epoch_line << '\n';
+                }
+            return;
+        }
+
+    if (!offset.empty())
+        {
+            line += std::string(6, ' ');
+            line += rightJustify(offset, offset_width);
         }
 
     line += std::string(80 - line.size(), ' ');
@@ -2633,6 +2640,12 @@ void update_nav_header_from_info(std::fstream& out, const std::string& filename,
 
 int get_version(const Signal_Enabled_Flags& flags, int version)
 {
+    if (version != 4 && flags.check_any_enabled(BDS_B1C, BDS_B2A))
+        {
+            std::cout << "WARNING: Changing RINEX version to 4.02 because RINEX 2.11/3.02 do not define BeiDou B1C/B2a observation codes.\n";
+            return 4;
+        }
+
     // GPS L1C carries CNAV-2, whose ephemeris records only exist from RINEX 4 on
     const bool gps_requires_cnav = flags.check_any_enabled(GPS_2S, GPS_L5, GPS_L1C) && !flags.check_any_enabled(GPS_1C);
     const bool qzss_requires_cnav = flags.check_any_enabled(QZS_J5) && !flags.check_any_enabled(QZS_J1);
@@ -2683,6 +2696,8 @@ Rinex_Printer::Rinex_Printer(uint32_t signal_enabled_flags,
                             d_flags(signal_enabled_flags),
                             d_version(get_version(d_flags, version)),
                             d_stringVersion(d_version == 2 ? "2.11" : (d_version == 4 ? "4.02" : "3.02")),  // Only versions 2.11, 3.02 and 4.02
+                            d_data_component_signals(0xFFFFFFFFU),
+                            d_pilot_component_signals(0xFFFFFFFFU),
                             d_ref_gps_week(ref_gps_week),
                             navfilename(getNavFilePath(d_flags, d_version, base_name, base_rinex_path)),
                             obsfilename(getFilePath("RINEX_FILE_TYPE_OBS", base_name, base_rinex_path)),
@@ -2711,7 +2726,7 @@ Rinex_Printer::Rinex_Printer(uint32_t signal_enabled_flags,
 
     for (const auto& it : fileMap)
         {
-            it.second.open(it.first, std::ios::out | std::ios::in | std::ios::app);
+            it.second.open(it.first, std::ios::out | std::ios::in | std::ios::trunc);
             all_open = all_open && it.second.is_open();
         }
 
@@ -2774,10 +2789,52 @@ Rinex_Printer::~Rinex_Printer() noexcept
 }
 
 
+void Rinex_Printer::set_tracked_components(uint32_t data_signals, uint32_t pilot_signals)
+{
+    d_data_component_signals = data_signals;
+    d_pilot_component_signals = pilot_signals;
+}
+
+
+void Rinex_Printer::add_measured_components(const std::map<int, Gnss_Synchro>& gnss_observables_map)
+{
+    // The header declares the components that the channels are set to track.
+    // The measurements at hand have the last word, should they differ.
+    static const auto signal_flags = string_to_signal_flag_map();
+    for (const auto& observable : gnss_observables_map)
+        {
+            const auto& synchro = observable.second;
+            const auto signal = signal_flags.find(std::string(synchro.Signal, 2));
+            if (signal == signal_flags.end())
+                {
+                    continue;
+                }
+            uint32_t* component_signals = nullptr;
+            if (synchro.tracking_component == Gnss_Synchro::TrackingComponent::Data)
+                {
+                    component_signals = &d_data_component_signals;
+                }
+            else if (synchro.tracking_component == Gnss_Synchro::TrackingComponent::Pilot)
+                {
+                    component_signals = &d_pilot_component_signals;
+                }
+            const bool any_known = ((d_data_component_signals | d_pilot_component_signals) & signal->second) != 0U;
+            if (component_signals != nullptr && any_known && (*component_signals & signal->second) == 0U)
+                {
+                    *component_signals |= signal->second;
+                    LOG(WARNING) << "RINEX: adding the " << synchro.System << " " << synchro.observation_code()
+                                 << " observation types found in the measurements, which the tracking configuration did not announce";
+                }
+        }
+}
+
+
 void Rinex_Printer::print_rinex_annotation(const Rtklib_Solver* pvt_solver,
     const std::map<int, Gnss_Synchro>& gnss_observables_map,
     double rx_time,
-    bool flag_write_RINEX_obs_output)
+    bool flag_write_RINEX_obs_output,
+    double receiver_clock_offset_s,
+    bool receiver_clock_offset_applied)
 {
     const auto galileo_ephemeris_iter = pvt_solver->galileo_ephemeris_map.cbegin();
     const auto gps_ephemeris_iter = pvt_solver->gps_ephemeris_map.cbegin();
@@ -2814,7 +2871,7 @@ void Rinex_Printer::print_rinex_annotation(const Rtklib_Solver* pvt_solver,
         {
             return;
         }
-    if (d_flags.has_galileo && !has_galileo_eph)
+    if (galileo_ephemeris_expected(d_flags) && !has_galileo_eph)
         {
             return;
         }
@@ -2851,8 +2908,10 @@ void Rinex_Printer::print_rinex_annotation(const Rtklib_Solver* pvt_solver,
             seconds = fmod(rx_time, 60);
             system_time_str = "GPS";
         }
-    else if (d_flags.has_galileo)
+    else if (has_galileo_eph && (galileo_ephemeris_expected(d_flags) || d_flags.only_galileo))
         {
+            // With E6 as the only Galileo signal, Galileo time is used only if
+            // no other constellation can give the time
             system_time = Rinex_Printer::compute_Galileo_time(galileo_ephemeris_iter->second, rx_time);
             seconds = fmod(rx_time, 60);
             system_time_str = "GAL";
@@ -3030,7 +3089,8 @@ void Rinex_Printer::print_rinex_annotation(const Rtklib_Solver* pvt_solver,
                         }
                 }
 
-            rinex_obs_header(obsFile, system_time_str, system_time, seconds);
+            add_measured_components(gnss_observables_map);
+            rinex_obs_header(obsFile, system_time_str, system_time, seconds, receiver_clock_offset_applied);
             rinex_nav_header(navFile, iono_lines, time_corr_lines, leap_second_line);
 
             if (has_gps_lnav_eph)
@@ -3080,9 +3140,9 @@ void Rinex_Printer::print_rinex_annotation(const Rtklib_Solver* pvt_solver,
 
     if (d_rinex_header_written && flag_write_RINEX_obs_output)  // The header is already written, we can now log the navigation message data
         {
-            const auto constel_signal_flags = get_constel_signal_flags(d_flags);
-            const auto constel_observables = get_constellation_observables_map(constel_signal_flags, gnss_observables_map);
-            add_obs_epoch_record(obsFile, system_time, seconds, d_version, constel_observables);
+            const auto schema = get_observation_schema(d_flags, d_version, d_data_component_signals, d_pilot_component_signals);
+            const auto constel_observables = get_constellation_observables_map(schema, gnss_observables_map, d_version, d_undeclared_codes_reported);
+            add_obs_epoch_record(obsFile, system_time, seconds, d_version, constel_observables, receiver_clock_offset_s);
             add_constellation_obs_sat_record_lines(obsFile, d_flags, constel_observables, d_version);
 
             if (!d_rinex_header_updated && d_version != 4)
@@ -4324,7 +4384,8 @@ void Rinex_Printer::rinex_nav_header(std::fstream& out,
 void Rinex_Printer::rinex_obs_header(std::fstream& out,
     const std::string& time_constellation,
     const boost::posix_time::ptime& system_time,
-    double seconds)
+    double seconds,
+    bool receiver_clock_offset_applied)
 {
     std::string constellation_legend;
 
@@ -4428,26 +4489,21 @@ void Rinex_Printer::rinex_obs_header(std::fstream& out,
         }
     else
         {
-            // -------- SYS / OBS TYPES
-            if (d_flags.has_gps)
+            // Header and records share exactly the same component-aware schema.
+            const auto schema = get_observation_schema(d_flags, d_version, d_data_component_signals, d_pilot_component_signals);
+            for (const char system : {'G', 'E', 'R', 'C', 'J'})
                 {
-                    add_obs_sys_obs_type_gps(out, d_flags, observationType, observationCode);
-                }
-            if (d_flags.has_galileo)
-                {
-                    add_obs_sys_obs_type_galileo(out, d_flags, observationType, observationCode);
-                }
-            if (d_flags.has_glonass)
-                {
-                    add_obs_sys_obs_type_glonass(out, d_flags, observationType, observationCode);
-                }
-            if (d_flags.has_beidou)
-                {
-                    add_obs_sys_obs_type_beidou(out, d_flags, observationType, observationCode, d_version);
-                }
-            if (d_flags.has_qzss)
-                {
-                    add_obs_sys_obs_type_qzss(out, d_flags, observationType, observationCode);
+                    const auto constellation = schema.find(system);
+                    if (constellation == schema.end())
+                        {
+                            continue;
+                        }
+                    std::vector<std::string> codes;
+                    for (const auto& column : constellation->second)
+                        {
+                            codes.push_back(column.second);
+                        }
+                    add_obs_sys_obs_type(out, system, 4 * codes.size(), observationType, codes);
                 }
 
             // -------- Signal Strength units
@@ -4457,7 +4513,42 @@ void Rinex_Printer::rinex_obs_header(std::fstream& out,
     // -------- TIME OF FIRST OBS
     add_obs_time_first_obs(out, time_constellation, system_time, seconds);
 
-    // -------- SYS /PHASE SHIFTS
+    // -------- RCV CLOCK OFFS APPL
+    // Required if the epoch records report the receiver clock offset
+    std::string clock_offset_line = rightJustify(receiver_clock_offset_applied ? "1" : "0", 6);
+    clock_offset_line.resize(60, ' ');
+    clock_offset_line += leftJustify("RCV CLOCK OFFS APPL", 20);
+    out << clock_offset_line << '\n';
+
+    // -------- SYS / PHASE SHIFT
+    // Mandatory in RINEX 3.02 (section 9.1). Tracking and telemetry decoding
+    // already align the carrier phases, so no correction is applied here: the
+    // field is left blank for the reference signal of each band and is zero for
+    // the signals aligned to it. RINEX 4.02 (section 5.2.12) deprecates the
+    // record and tells encoders to ignore it, so it is not written there.
+    if (d_version == 3)
+        {
+            const auto schema = get_observation_schema(d_flags, d_version, d_data_component_signals, d_pilot_component_signals);
+            for (const char system : {'G', 'E', 'R', 'C', 'J'})
+                {
+                    const auto constellation = schema.find(system);
+                    if (constellation == schema.end())
+                        {
+                            continue;
+                        }
+                    for (const auto& column : constellation->second)
+                        {
+                            std::string line = std::string(1, system) + " L" + column.second;
+                            if (!is_phase_reference_signal(system, column.second))
+                                {
+                                    line += " " + rightJustify("0.00000", 8);
+                                }
+                            line.resize(60, ' ');
+                            line += leftJustify("SYS / PHASE SHIFT", 20);
+                            out << line << '\n';
+                        }
+                }
+        }
 
     if (d_version >= 3 && d_flags.has_glonass)
         {

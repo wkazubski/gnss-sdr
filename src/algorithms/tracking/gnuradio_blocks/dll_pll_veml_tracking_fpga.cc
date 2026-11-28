@@ -21,13 +21,13 @@
  */
 
 #include "dll_pll_veml_tracking_fpga.h"
+#include "GNSS_MATH_CONSTANTS.h"
 #include "GPS_L1_CA.h"
 #include "GPS_L2C.h"
 #include "GPS_L5.h"
 #include "Galileo_E1.h"
 #include "Galileo_E5a.h"
 #include "Galileo_E6.h"
-#include "MATH_CONSTANTS.h"
 #include "fpga_multicorrelator.h"
 #include "galileo_e6_signal_replica.h"
 #include "gnss_satellite.h"
@@ -735,7 +735,16 @@ void dll_pll_veml_tracking_fpga::run_dll_pll()
     else
         {
             // Secondary code acquired. No symbols transition should be present in the signal
-            d_carr_phase_error_hz = pll_four_quadrant_atan(d_P_accu) / TWO_PI;
+            if (d_trk_parameters.keep_phase_at_secondary_lock && !d_Flag_PLL_180_deg_phase_locked)
+                {
+                    // the wiped-off pilot comes out negative at the phase the Costas loop
+                    // held; take it with that sign instead of pulling the carrier half a cycle
+                    d_carr_phase_error_hz = pll_four_quadrant_atan(-d_P_accu) / TWO_PI;
+                }
+            else
+                {
+                    d_carr_phase_error_hz = pll_four_quadrant_atan(d_P_accu) / TWO_PI;
+                }
         }
 
     if ((d_pull_in_transitory == true && d_trk_parameters.enable_fll_pull_in == true) || d_trk_parameters.enable_fll_steady_state)
@@ -817,7 +826,11 @@ void dll_pll_veml_tracking_fpga::check_carrier_phase_coherent_initialization()
 {
     if (d_acc_carrier_phase_initialized == false)
         {
-            d_acc_carrier_phase_rad = -d_rem_carr_phase_rad;
+            // Align quadrature pilots to the data reference, and GPS L2C to
+            // L2 P(Y), as in software tracking.
+            const bool quadrature_pilot = d_trk_parameters.track_pilot && (d_signal_type == "L5" || d_signal_type == "5X");
+            const double reference_offset = (quadrature_pilot || d_signal_type == "2S") ? HALF_PI : 0.0;
+            d_acc_carrier_phase_rad = -(d_rem_carr_phase_rad + reference_offset);
             d_acc_carrier_phase_initialized = true;
             d_carrier_phase_discontinuity = true;  // the carrier phase ambiguity starts again
         }
@@ -1841,9 +1854,13 @@ int dll_pll_veml_tracking_fpga::general_work(int noutput_items __attribute__((un
                         save_correlation_results();
                         update_tracking_vars();
 
-                        if (d_current_data_symbol == 0)
+                        // dump_every_code_period also logs the correlations inside a symbol
+                        if (d_current_data_symbol == 0 || d_trk_parameters.dump_every_code_period)
                             {
                                 log_data();
+                            }
+                        if (d_current_data_symbol == 0)
+                            {
                                 // ########### Output the tracking results to Telemetry block ##########
                                 // Fill the acquisition data
                                 current_synchro_data = *d_acquisition_gnss_synchro;
@@ -1896,10 +1913,14 @@ int dll_pll_veml_tracking_fpga::general_work(int noutput_items __attribute__((un
                                 run_dll_pll();
                                 update_tracking_vars();
                                 check_carrier_phase_coherent_initialization();
+                                // enable write dump file this cycle (valid DLL/PLL cycle);
+                                // dump_every_code_period also logs the correlations inside a symbol
+                                if (d_current_data_symbol == 0 || d_trk_parameters.dump_every_code_period)
+                                    {
+                                        log_data();
+                                    }
                                 if (d_current_data_symbol == 0)
                                     {
-                                        // enable write dump file this cycle (valid DLL/PLL cycle)
-                                        log_data();
                                         // ########### Output the tracking results to Telemetry block ##########
                                         // Fill the acquisition data
                                         current_synchro_data = *d_acquisition_gnss_synchro;
@@ -1954,9 +1975,13 @@ int dll_pll_veml_tracking_fpga::general_work(int noutput_items __attribute__((un
                         save_correlation_results();
                         update_tracking_vars();
 
-                        if (d_current_data_symbol == 0)
+                        // dump_every_code_period also logs the correlations inside a symbol
+                        if (d_current_data_symbol == 0 || d_trk_parameters.dump_every_code_period)
                             {
                                 log_data();
+                            }
+                        if (d_current_data_symbol == 0)
+                            {
                                 // ########### Output the tracking results to Telemetry block ##########
                                 // Fill the acquisition data
                                 current_synchro_data = *d_acquisition_gnss_synchro;
@@ -2019,10 +2044,14 @@ int dll_pll_veml_tracking_fpga::general_work(int noutput_items __attribute__((un
                                 update_tracking_vars();
                                 check_carrier_phase_coherent_initialization();
 
+                                // enable write dump file this cycle (valid DLL/PLL cycle);
+                                // dump_every_code_period also logs the correlations inside a symbol
+                                if (d_current_data_symbol == 0 || d_trk_parameters.dump_every_code_period)
+                                    {
+                                        log_data();
+                                    }
                                 if (d_current_data_symbol == 0)
                                     {
-                                        // enable write dump file this cycle (valid DLL/PLL cycle)
-                                        log_data();
                                         // ########### Output the tracking results to Telemetry block ##########
                                         // Fill the acquisition data
                                         current_synchro_data = *d_acquisition_gnss_synchro;
@@ -2079,6 +2108,7 @@ int dll_pll_veml_tracking_fpga::general_work(int noutput_items __attribute__((un
                 {
                     d_carrier_phase_discontinuity = false;
                 }
+            current_synchro_data.tracking_component = d_trk_parameters.track_pilot ? Gnss_Synchro::TrackingComponent::Pilot : Gnss_Synchro::TrackingComponent::Data;
             *out[0] = std::move(current_synchro_data);
             return 1;
         }
