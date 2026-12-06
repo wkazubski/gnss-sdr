@@ -24,6 +24,7 @@
 #include <boost/exception/diagnostic_information.hpp>
 #include <cstdint>
 #include <iostream>
+#include <stdexcept>
 #include <utility>
 
 #if USE_GLOG_AND_GFLAGS
@@ -59,7 +60,7 @@ RtlTcpSignalSource::RtlTcpSignalSource(const ConfigurationInterface* configurati
 
     // rtl_tcp PARAMETERS
     const std::string default_address("127.0.0.1");
-    const int16_t default_port = 1234;
+    const uint16_t default_port = 1234;
     item_type_ = configuration->property(role + ".item_type", default_item_type);
     address_ = configuration->property(role + ".address", default_address);
     port_ = configuration->property(role + ".port", default_port);
@@ -72,7 +73,7 @@ RtlTcpSignalSource::RtlTcpSignalSource(const ConfigurationInterface* configurati
         {
             item_size_ = sizeof(gr_complex);
             // 1. Make the gr block
-            MakeBlock();
+            MakeBlock(queue);
 
             // 2 set sampling rate
             signal_source_->set_sample_rate(sample_rate_);
@@ -113,11 +114,20 @@ RtlTcpSignalSource::RtlTcpSignalSource(const ConfigurationInterface* configurati
     if (samples_ != 0ULL)
         {
             DLOG(INFO) << "Send STOP signal after " << samples_ << " samples";
-            valve_ = gnss_sdr_make_valve(item_size_, samples_, queue);
+            auto valve = gnss_sdr_make_valve(item_size_, samples_, queue);
+            if (dump_)
+                {
+                    // the valve writes the dump, so that it is complete when the receiver stops
+                    DLOG(INFO) << "Dumping output into file " << dump_filename_;
+                    if (!valve->dump_to_file(dump_filename_))
+                        {
+                            throw std::runtime_error("can't open file " + dump_filename_);
+                        }
+                }
+            valve_ = std::move(valve);
             DLOG(INFO) << "valve(" << valve_->unique_id() << ")";
         }
-
-    if (dump_)
+    else if (dump_)
         {
             DLOG(INFO) << "Dumping output into file " << dump_filename_;
             file_sink_ = gr::blocks::file_sink::make(item_size_, dump_filename_.c_str());
@@ -134,13 +144,13 @@ RtlTcpSignalSource::RtlTcpSignalSource(const ConfigurationInterface* configurati
 }
 
 
-void RtlTcpSignalSource::MakeBlock()
+void RtlTcpSignalSource::MakeBlock(Concurrent_Queue<pmt::pmt_t>* queue)
 {
     try
         {
             std::cout << "Connecting to " << address_ << ":" << port_ << '\n';
             LOG(INFO) << "Connecting to " << address_ << ":" << port_;
-            signal_source_ = rtl_tcp_make_signal_source_c(address_, port_, flip_iq_);
+            signal_source_ = rtl_tcp_make_signal_source_c(address_, port_, queue, flip_iq_);
         }
     catch (const boost::exception& e)
         {
@@ -156,11 +166,6 @@ void RtlTcpSignalSource::connect(gr::top_block_sptr top_block)
         {
             top_block->connect(signal_source_, 0, valve_, 0);
             DLOG(INFO) << "connected rtl tcp source to valve";
-            if (dump_)
-                {
-                    top_block->connect(valve_, 0, file_sink_, 0);
-                    DLOG(INFO) << "connected valve to file sink";
-                }
         }
     else if (dump_)
         {
@@ -175,10 +180,6 @@ void RtlTcpSignalSource::disconnect(gr::top_block_sptr top_block)
     if (samples_ != 0ULL)
         {
             top_block->disconnect(signal_source_, 0, valve_, 0);
-            if (dump_)
-                {
-                    top_block->disconnect(valve_, 0, file_sink_, 0);
-                }
         }
     else if (dump_)
         {

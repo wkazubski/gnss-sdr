@@ -33,6 +33,7 @@
 #include "galileo_almanac_helper.h"
 #include "galileo_ephemeris.h"
 #include "galileo_has_data.h"
+#include "galileo_inav_message.h"
 #include "galileo_iono.h"
 #include "galileo_reduced_ced.h"
 #include "galileo_utc_model.h"
@@ -56,6 +57,7 @@
 #include "gps_iono.h"
 #include "gps_utc_model.h"
 #include "gpx_printer.h"
+#include "has_csv_printer.h"
 #include "has_simple_printer.h"
 #include "kml_printer.h"
 #include "monitor_ephemeris_udp_sink.h"
@@ -147,13 +149,15 @@ double carrier_frequency_hz(const Gnss_Synchro& observable)
 
 
 /* console tag for the RTKLIB solution status; empty for single-point and
-   no-solution so that the default output is unchanged */
-std::string solution_status_tag(int solution_status)
+   no-solution so that the default output is unchanged. In the PPP modes,
+   RTKLIB reports a solution with fixed ambiguities as SOLQ_FIX, the status
+   of the RTK ones, and a float solution as SOLQ_PPP */
+std::string solution_status_tag(int solution_status, bool ppp_mode)
 {
     switch (solution_status)
         {
         case SOLQ_FIX:
-            return " [RTK FIXED]";
+            return ppp_mode ? " [PPP FIXED]" : " [RTK FIXED]";
         case SOLQ_FLOAT:
             return " [RTK FLOAT]";
         case SOLQ_SBAS:
@@ -301,6 +305,7 @@ rtklib_pvt_gs::rtklib_pvt_gs(uint32_t nchannels,
       d_pvt_solver_errors_counter(0),
       d_last_fixed_base_status(-1),
       d_last_solution_status(SOLQ_NONE),
+      d_ppp_mode(rtk.opt.mode >= PMODE_PPP_KINEMA),
       d_dump(conf_.dump),
       d_dump_mat(conf_.dump_mat && conf_.dump),
       d_rinex_output_enabled(conf_.rinex_output_enabled),
@@ -621,6 +626,12 @@ rtklib_pvt_gs::rtklib_pvt_gs(uint32_t nchannels,
             d_has_simple_printer = nullptr;
         }
 
+    // Initialize HAS CSV printer
+    if (signal_enabled_flags.check_any_enabled(GAL_E6) && conf_.has_csv_output_enabled)
+        {
+            d_has_csv_printer = std::make_unique<Has_Csv_Printer>(conf_.has_output_file_path);
+        }
+
     // Initialize AN printer
     if (d_an_printer_enabled)
         {
@@ -743,6 +754,15 @@ rtklib_pvt_gs::rtklib_pvt_gs(uint32_t nchannels,
             d_internal_pvt_solver = std::make_shared<Rtklib_Solver>(rtk, conf_, dump_ls_pvt_filename, d_signal_enabled_flags, d_dump, d_dump_mat);
             d_internal_pvt_solver->set_ref_gps_week(conf_.ref_gps_week);
             d_user_pvt_solver = d_internal_pvt_solver;
+        }
+
+    if (d_osnma_strict)
+        {
+            // Galileo HAS and SSR corrections can refer to the ephemeris replaced by
+            // the current one, which only the solver gets to select
+            const auto is_verified = [this](const Galileo_Ephemeris& ephemeris) { return is_verified_by_osnma(ephemeris); };
+            d_internal_pvt_solver->set_galileo_osnma_test(is_verified);
+            d_user_pvt_solver->set_galileo_osnma_test(is_verified);
         }
 
     // set the RTKLIB trace (debug) level
@@ -1890,10 +1910,14 @@ void rtklib_pvt_gs::msg_handler_telemetry(const pmt::pmt_t& msg)
                 {
                     // ### Galileo IONO ###
                     const auto galileo_iono = wht::any_cast<std::shared_ptr<Galileo_Iono>>(pmt::any_ref(msg));
-                    d_internal_pvt_solver->galileo_iono = *galileo_iono;
-                    if (d_enable_rx_clock_correction == true)
+                    // In OSNMA strict mode, the model comes from the data that OSNMA verified
+                    if (!d_osnma_strict)
                         {
-                            d_user_pvt_solver->galileo_iono = *galileo_iono;
+                            d_internal_pvt_solver->galileo_iono = *galileo_iono;
+                            if (d_enable_rx_clock_correction == true)
+                                {
+                                    d_user_pvt_solver->galileo_iono = *galileo_iono;
+                                }
                         }
                     DLOG(INFO) << "New IONO record has arrived";
                 }
@@ -1901,10 +1925,14 @@ void rtklib_pvt_gs::msg_handler_telemetry(const pmt::pmt_t& msg)
                 {
                     // ### Galileo UTC MODEL ###
                     const auto galileo_utc_model = wht::any_cast<std::shared_ptr<Galileo_Utc_Model>>(pmt::any_ref(msg));
-                    d_internal_pvt_solver->galileo_utc_model = *galileo_utc_model;
-                    if (d_enable_rx_clock_correction == true)
+                    // In OSNMA strict mode, the model comes from the data that OSNMA verified
+                    if (!d_osnma_strict)
                         {
-                            d_user_pvt_solver->galileo_utc_model = *galileo_utc_model;
+                            d_internal_pvt_solver->galileo_utc_model = *galileo_utc_model;
+                            if (d_enable_rx_clock_correction == true)
+                                {
+                                    d_user_pvt_solver->galileo_utc_model = *galileo_utc_model;
+                                }
                         }
                     DLOG(INFO) << "New UTC record has arrived";
                 }
@@ -1963,7 +1991,7 @@ void rtklib_pvt_gs::msg_handler_telemetry(const pmt::pmt_t& msg)
                     // insert new ephemeris record
                     DLOG(INFO) << "GLONASS GNAV New Ephemeris record inserted in global map with TOW =" << glonass_gnav_eph->d_TOW
                                << ", Week Number =" << glonass_gnav_eph->d_WN
-                               << " and Ephemeris IOD in UTC = " << glonass_gnav_eph->compute_GLONASS_time(glonass_gnav_eph->d_t_b)
+                               << " and Ephemeris IOD in UTC = " << glonass_gnav_eph->glot_to_utc(glonass_gnav_eph->d_t_b, 0.0)
                                << " from SV = " << glonass_gnav_eph->i_satellite_slot_number;
                     // update/insert new ephemeris record to the global ephemeris map
                     if (d_rinex_output_enabled && d_rp->is_rinex_header_written())  // The header is already written, we can now log the navigation message data
@@ -2252,6 +2280,10 @@ void rtklib_pvt_gs::msg_handler_has_data(const pmt::pmt_t& msg)
                         {
                             d_has_simple_printer->print_message(has_data.get());
                         }
+                    if (d_has_csv_printer)
+                        {
+                            d_has_csv_printer->print_message(has_data.get());
+                        }
                     if (d_rtcm_printer && has_valid_gst)
                         {
                             d_rtcm_printer->Print_IGM_Messages(*has_data.get());
@@ -2265,19 +2297,37 @@ void rtklib_pvt_gs::msg_handler_has_data(const pmt::pmt_t& msg)
 }
 
 
+bool rtklib_pvt_gs::is_verified_by_osnma(const Galileo_Ephemeris& ephemeris) const
+{
+    // The ephemeris is authenticated only if it was decoded from the very bits
+    // that OSNMA verified
+    const auto auth_nav_data_list = d_auth_nav_data_map.find(ephemeris.PRN);
+    if (auth_nav_data_list == d_auth_nav_data_map.cend())
+        {
+            return false;
+        }
+    const auto auth_it = auth_nav_data_list->second.find(ephemeris.osnma_nav_bits);
+    if (auth_it == auth_nav_data_list->second.cend())
+        {
+            return false;
+        }
+    const auto eph_gst = osnma::galileo_gst_seconds(osnma::galileo_week_to_uint(ephemeris.WN),
+        osnma::galileo_tow_to_uint(ephemeris.tow));
+    return osnma::auth_gst_matches_nav_data(auth_it->second, eph_gst);
+}
+
+
 void rtklib_pvt_gs::msg_handler_osnma(const pmt::pmt_t& msg)
 {
     try
         {
-            // Still not sure about what we should receive here.
-            // It should be a structure with the list of PRNs authenticated (NavData and utcData,
-            // so with ADKD0 and ADKD12 validated), their corresponding TOW at the beginning
-            // of the authenticated subframe, and maybe the COP.
+            // Navigation data verified by OSNMA: the satellite it belongs to, its bits,
+            // and the time at the beginning of the subframe in which they were received.
             const size_t msg_type_hash_code = pmt::any_ref(msg).type().hash_code();
             if (msg_type_hash_code == typeid(std::shared_ptr<OSNMA_NavData>).hash_code())
                 {
                     const auto osnma_data = wht::any_cast<std::shared_ptr<OSNMA_NavData>>(pmt::any_ref(msg));
-                    if (!osnma_data->get_ephemeris_data().empty())
+                    if (osnma_data->get_verified_status())
                         {
                             auto auth_wn = osnma_data->get_wn_sf0();
                             auto auth_tow = osnma_data->get_tow_sf0();
@@ -2287,7 +2337,51 @@ void rtklib_pvt_gs::msg_handler_osnma(const pmt::pmt_t& msg)
                                     auth_wn = osnma_data->get_last_received_WN();
                                     auth_tow = osnma_data->get_last_received_TOW();
                                 }
-                            d_auth_nav_data_map[osnma_data->get_prn_d()][osnma_data->get_IOD_nav()] = osnma::galileo_gst_seconds(auth_wn, auth_tow);
+                            const uint64_t auth_gst = osnma::galileo_gst_seconds(auth_wn, auth_tow);
+
+                            // I/NAV Words 1 to 5 (ADKD 0 and 12). Empty for the timing data of ADKD 4
+                            const std::string auth_nav_bits = osnma_data->get_ephemeris_data();
+                            if (!auth_nav_bits.empty())
+                                {
+                                    // Keep the verified bits: PRN and issue of data do not identify them
+                                    d_auth_nav_data_map[osnma_data->get_prn_d()][auth_nav_bits] = auth_gst;
+                                }
+
+                            if (d_osnma_strict)
+                                {
+                                    // Models decoded from the verified bits. Data sets verified
+                                    // late do not replace the models of more recent ones
+                                    if (!auth_nav_bits.empty() && auth_gst >= d_auth_galileo_iono_gst)
+                                        {
+                                            Galileo_Iono galileo_iono = Galileo_Inav_Message::get_iono_from_osnma_nav_bits(auth_nav_bits);
+                                            if (galileo_iono.valid)
+                                                {
+                                                    galileo_iono.WN = static_cast<int32_t>(auth_wn);
+                                                    galileo_iono.tow = static_cast<int32_t>(auth_tow);
+                                                    d_auth_galileo_iono_gst = auth_gst;
+                                                    d_internal_pvt_solver->galileo_iono = galileo_iono;
+                                                    if (d_enable_rx_clock_correction == true)
+                                                        {
+                                                            d_user_pvt_solver->galileo_iono = galileo_iono;
+                                                        }
+                                                }
+                                        }
+                                    // I/NAV Words 6 and 10 (ADKD 4)
+                                    const std::string auth_timing_bits = osnma_data->get_utc_data();
+                                    if (!auth_timing_bits.empty() && auth_gst >= d_auth_galileo_utc_model_gst)
+                                        {
+                                            const Galileo_Utc_Model galileo_utc_model = Galileo_Inav_Message::get_utc_model_from_osnma_nav_bits(auth_timing_bits);
+                                            if (galileo_utc_model.flag_utc_model)
+                                                {
+                                                    d_auth_galileo_utc_model_gst = auth_gst;
+                                                    d_internal_pvt_solver->galileo_utc_model = galileo_utc_model;
+                                                    if (d_enable_rx_clock_correction == true)
+                                                        {
+                                                            d_user_pvt_solver->galileo_utc_model = galileo_utc_model;
+                                                        }
+                                                }
+                                        }
+                                }
                         }
                 }
         }
@@ -2960,17 +3054,28 @@ void rtklib_pvt_gs::report_solution_status()
     d_last_solution_status = status;
     /* announce only transitions involving a differential, SBAS or PPP state;
        plain single-point operation keeps the classic console output */
-    if (solution_status_tag(previous_status).empty() && solution_status_tag(status).empty())
+    if (solution_status_tag(previous_status, d_ppp_mode).empty() && solution_status_tag(status, d_ppp_mode).empty())
         {
             return;
         }
+    /* in the PPP modes, SOLQ_FIX is a PPP solution with fixed ambiguities */
+    const bool previous_ppp = previous_status == SOLQ_PPP || (d_ppp_mode && previous_status == SOLQ_FIX);
     std::ostringstream report;
     switch (status)
         {
         case SOLQ_FIX:
-            report << "RTK ambiguities fixed (AR ratio " << std::fixed << std::setprecision(1)
-                   << d_user_pvt_solver->pvt_sol.ratio << ", threshold "
-                   << d_user_pvt_solver->pvt_sol.thres << ")";
+            if (d_ppp_mode)
+                {
+                    /* the PPP ambiguity resolution validates each ambiguity
+                       on its own: there is no ratio to report */
+                    report << "PPP ambiguities fixed";
+                }
+            else
+                {
+                    report << "RTK ambiguities fixed (AR ratio " << std::fixed << std::setprecision(1)
+                           << d_user_pvt_solver->pvt_sol.ratio << ", threshold "
+                           << d_user_pvt_solver->pvt_sol.thres << ")";
+                }
             break;
         case SOLQ_FLOAT:
             if (previous_status == SOLQ_FIX)
@@ -2990,7 +3095,14 @@ void rtklib_pvt_gs::report_solution_status()
             report << "SBAS-corrected solution";
             break;
         case SOLQ_PPP:
-            report << "PPP solution";
+            if (previous_status == SOLQ_FIX)
+                {
+                    report << "PPP fix lost: float solution";
+                }
+            else
+                {
+                    report << "PPP solution";
+                }
             break;
         default:
             /* fell back to single-point (or lost the solution) from a labeled state */
@@ -2998,7 +3110,7 @@ void rtklib_pvt_gs::report_solution_status()
                 {
                     report << "SBAS corrections lost: single-point solution";
                 }
-            else if (previous_status == SOLQ_PPP)
+            else if (previous_ppp)
                 {
                     report << "PPP lost: single-point solution";
                 }
@@ -3008,7 +3120,7 @@ void rtklib_pvt_gs::report_solution_status()
                 }
             break;
         }
-    const std::string& color = solution_status_tag(status).empty() ? TEXT_BOLD_YELLOW : solution_status_color(status);
+    const std::string& color = solution_status_tag(status, d_ppp_mode).empty() ? TEXT_BOLD_YELLOW : solution_status_color(status);
     std::cout << color << report.str() << TEXT_RESET << std::endl;
     LOG(INFO) << "Solution status change: " << report.str();
 }
@@ -3025,7 +3137,7 @@ void rtklib_pvt_gs::report_solution_outage()
             return;
         }
     d_last_solution_status = SOLQ_NONE;
-    if (solution_status_tag(previous_status).empty())
+    if (solution_status_tag(previous_status, d_ppp_mode).empty())
         {
             return; /* plain single-point operation keeps the classic output */
         }
@@ -3034,7 +3146,7 @@ void rtklib_pvt_gs::report_solution_outage()
         {
             report << "SBAS corrections lost: no PVT solution";
         }
-    else if (previous_status == SOLQ_PPP)
+    else if (previous_status == SOLQ_PPP || (d_ppp_mode && previous_status == SOLQ_FIX))
         {
             report << "PPP lost: no PVT solution";
         }
@@ -3232,14 +3344,14 @@ int rtklib_pvt_gs::work(int noutput_items, gr_vector_const_void_star& input_item
                                             // Pick up only recently authenticated full-precision navigation data.
                                             const auto eph_gst = osnma::galileo_gst_seconds(osnma::galileo_week_to_uint(selected_galileo_ephemeris.WN),
                                                 osnma::galileo_tow_to_uint(selected_galileo_ephemeris.tow));
-                                            auto IOD_nav_list = d_auth_nav_data_map.find(selected_galileo_ephemeris.PRN);
-                                            if (IOD_nav_list != d_auth_nav_data_map.cend())
+                                            auto auth_nav_data_list = d_auth_nav_data_map.find(selected_galileo_ephemeris.PRN);
+                                            if (auth_nav_data_list != d_auth_nav_data_map.cend())
                                                 {
-                                                    for (auto auth_it = IOD_nav_list->second.begin(); auth_it != IOD_nav_list->second.end();)
+                                                    for (auto auth_it = auth_nav_data_list->second.begin(); auth_it != auth_nav_data_list->second.end();)
                                                         {
                                                             if (osnma::auth_gst_is_stale(auth_it->second, eph_gst))
                                                                 {
-                                                                    auth_it = IOD_nav_list->second.erase(auth_it);
+                                                                    auth_it = auth_nav_data_list->second.erase(auth_it);
                                                                 }
                                                             else
                                                                 {
@@ -3247,17 +3359,14 @@ int rtklib_pvt_gs::work(int noutput_items, gr_vector_const_void_star& input_item
                                                                 }
                                                         }
 
-                                                    const auto IOD_nav = static_cast<uint32_t>(selected_galileo_ephemeris.IOD_nav);
-                                                    const auto auth_it = IOD_nav_list->second.find(IOD_nav);
-                                                    if (auth_it != IOD_nav_list->second.cend() &&
-                                                        osnma::auth_gst_matches_nav_data(auth_it->second, eph_gst))
+                                                    if (is_verified_by_osnma(selected_galileo_ephemeris))
                                                         {
                                                             store_valid_observable = true;
                                                         }
 
-                                                    if (IOD_nav_list->second.empty())
+                                                    if (auth_nav_data_list->second.empty())
                                                         {
-                                                            d_auth_nav_data_map.erase(IOD_nav_list);
+                                                            d_auth_nav_data_map.erase(auth_nav_data_list);
                                                         }
                                                 }
                                         }
@@ -3760,7 +3869,7 @@ int rtklib_pvt_gs::work(int noutput_items, gr_vector_const_void_star& input_item
                                                << " [deg], Long = " << d_user_pvt_solver->get_longitude()
                                                << " [deg], Height = " << d_user_pvt_solver->get_height()
                                                << " [m], with GDOP = " << d_user_pvt_solver->get_gdop()
-                                               << solution_status_tag(d_user_pvt_solver->pvt_sol.stat);
+                                               << solution_status_tag(d_user_pvt_solver->pvt_sol.stat, d_ppp_mode);
                                             std::cout << ss.str() << std::endl;
                                             d_end = std::chrono::system_clock::now();
                                             std::chrono::duration<double> elapsed_seconds = d_end - d_start;
@@ -3863,7 +3972,7 @@ int rtklib_pvt_gs::work(int noutput_items, gr_vector_const_void_star& input_item
                             auto* facet = new boost::posix_time::time_facet("%Y-%b-%d %H:%M:%S.%f %z");
                             std::cout.imbue(std::locale(std::cout.getloc(), facet));
                             const int solq = d_user_pvt_solver->pvt_sol.stat;
-                            const std::string solq_tag = solution_status_tag(solq);
+                            const std::string solq_tag = solution_status_tag(solq, d_ppp_mode);
                             const std::string solq_txt = solq_tag.empty() ? "" : solution_status_color(solq) + solq_tag;
                             std::cout
                                 << TEXT_BOLD_GREEN

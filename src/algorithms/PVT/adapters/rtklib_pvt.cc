@@ -904,6 +904,7 @@ Rtklib_Pvt::Rtklib_Pvt(const ConfigurationInterface* configuration,
     pvt_output_parameters.xml_output_enabled = configuration->property(role + ".xml_output_enabled", default_output_enabled);
     pvt_output_parameters.nmea_output_file_enabled = configuration->property(role + ".nmea_output_file_enabled", default_output_enabled);
     pvt_output_parameters.rtcm_output_file_enabled = configuration->property(role + ".rtcm_output_file_enabled", false);
+    pvt_output_parameters.has_csv_output_enabled = configuration->property(role + ".has_csv_output_enabled", false);
 
     const std::string default_output_path = configuration->property(role + ".output_path", std::string("."));
     pvt_output_parameters.output_path = default_output_path;
@@ -963,6 +964,10 @@ Rtklib_Pvt::Rtklib_Pvt(const ConfigurationInterface* configuration,
             if (enable_osnma && osnma_mode == "strict")
                 {
                     pvt_output_parameters.osnma_strict = true;
+                    if (iono_model == IONOOPT_BRDC)
+                        {
+                            LOG(INFO) << "Galileo OSNMA strict mode: the broadcast ionospheric model uses its default coefficients, since OSNMA does not authenticate the ones broadcast by GPS and QZSS";
+                        }
                 }
         }
 
