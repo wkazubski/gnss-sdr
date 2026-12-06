@@ -2002,8 +2002,21 @@ bool Rtklib_Solver::select_galileo_has_ephemeris(uint32_t prn, uint32_t observat
         {
             return false;
         }
+    // OSNMA does not authenticate the corrections. In its strict mode they
+    // apply only to an ephemeris that OSNMA verified: the PVT block checks the
+    // current one before passing the observables, but not the one it replaced
+    if (d_conf.osnma_strict && (!d_is_verified_by_osnma || !d_is_verified_by_osnma(*inav_ephemeris)))
+        {
+            return false;
+        }
     ephemeris = *inav_ephemeris;
     return true;
+}
+
+
+void Rtklib_Solver::set_galileo_osnma_test(std::function<bool(const Galileo_Ephemeris &)> is_verified_by_osnma)
+{
+    d_is_verified_by_osnma = std::move(is_verified_by_osnma);
 }
 
 
@@ -3638,7 +3651,11 @@ bool Rtklib_Solver::get_PVT(const std::map<int, Gnss_Synchro> &gnss_observables_
             d_nav_data.n = navigation_ephemerides;
             d_nav_data.ng = glo_valid_obs;
             d_sbas_corrections.copy_to(d_nav_data);
-            if (gps_iono.valid)
+            // OSNMA does not authenticate the Klobuchar coefficients of GPS and QZSS.
+            // In strict mode they are left out, so the broadcast ionospheric model
+            // falls back to its default coefficients
+            const bool use_klobuchar_coefficients = !d_conf.osnma_strict;
+            if (use_klobuchar_coefficients && gps_iono.valid)
                 {
                     d_nav_data.ion_gps[0] = gps_iono.alpha0;
                     d_nav_data.ion_gps[1] = gps_iono.alpha1;
@@ -3649,7 +3666,7 @@ bool Rtklib_Solver::get_PVT(const std::map<int, Gnss_Synchro> &gnss_observables_
                     d_nav_data.ion_gps[6] = gps_iono.beta2;
                     d_nav_data.ion_gps[7] = gps_iono.beta3;
                 }
-            if (!(gps_iono.valid) && gps_cnav_iono.valid)
+            if (use_klobuchar_coefficients && !(gps_iono.valid) && gps_cnav_iono.valid)
                 {
                     d_nav_data.ion_gps[0] = gps_cnav_iono.alpha0;
                     d_nav_data.ion_gps[1] = gps_cnav_iono.alpha1;
@@ -3660,7 +3677,7 @@ bool Rtklib_Solver::get_PVT(const std::map<int, Gnss_Synchro> &gnss_observables_
                     d_nav_data.ion_gps[6] = gps_cnav_iono.beta2;
                     d_nav_data.ion_gps[7] = gps_cnav_iono.beta3;
                 }
-            if (qzss_iono.valid || qzss_cnav_iono.valid)
+            if (use_klobuchar_coefficients && (qzss_iono.valid || qzss_cnav_iono.valid))
                 {
                     const Gps_Iono &qzss_iono_ref = qzss_iono.valid ? static_cast<const Gps_Iono &>(qzss_iono) : static_cast<const Gps_Iono &>(qzss_cnav_iono);
                     d_nav_data.ion_qzs[0] = qzss_iono_ref.alpha0;
@@ -3963,7 +3980,10 @@ bool Rtklib_Solver::get_PVT(const std::map<int, Gnss_Synchro> &gnss_observables_
                     rx_position_and_time[1] = pvt_sol.rr[1];  // [m]
                     rx_position_and_time[2] = pvt_sol.rr[2];  // [m]
 
-                    const bool is_ppp_solution = d_rtk.opt.mode >= PMODE_PPP_KINEMA && pvt_sol.stat == SOLQ_PPP;
+                    // The PPP filter reports its solution as SOLQ_PPP, or as SOLQ_FIX
+                    // if it fixed the ambiguities
+                    const bool is_ppp_solution = d_rtk.opt.mode >= PMODE_PPP_KINEMA &&
+                                                 (pvt_sol.stat == SOLQ_PPP || pvt_sol.stat == SOLQ_FIX);
                     // Receiver clock offset with respect to the GPS clock state, if
                     // the reference time system uses it and the solution has
                     // satellites on it. Otherwise, add the Galileo-GPS offset: without
@@ -3982,14 +4002,14 @@ bool Rtklib_Solver::get_PVT(const std::map<int, Gnss_Synchro> &gnss_observables_
                         }
                     this->set_rx_pos({rx_position_and_time[0], rx_position_and_time[1], rx_position_and_time[2]});  // save ECEF position for the next iteration
 
-                    /* RTKLIB stamps SOLQ_PPP whenever the PPP filter runs, even on
+                    /* RTKLIB stamps SOLQ_PPP (or SOLQ_FIX) whenever the PPP filter runs, even on
                        broadcast orbits and clocks; only claim PPP on precise orbits
                        and clocks: loaded products, or HAS corrections for every
                        satellite in the solution. Demoting here - after the PPP
                        dtr-unit handling above, which must follow the filter's
                        internal state - keeps the console, Monitor, dump and NMEA
                        outputs consistent with each other */
-                    if (pvt_sol.stat == SOLQ_PPP &&
+                    if (is_ppp_solution &&
                         !uses_precise_orbits_and_clocks(has_precise_ephemeris(), solution_sats, d_has_corrected_satellites_used))
                         {
                             pvt_sol.stat = SOLQ_SINGLE;

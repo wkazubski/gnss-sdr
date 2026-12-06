@@ -75,6 +75,58 @@ void Gnss_Sdr_Valve::open_valve()
 }
 
 
+bool Gnss_Sdr_Valve::dump_to_file(const std::string& filename)
+{
+    d_dump_file.open(filename.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!d_dump_file.is_open())
+        {
+            LOG(WARNING) << "Valve: unable to open the dump file " << filename;
+            return false;
+        }
+    d_dump_filename = filename;
+    return true;
+}
+
+
+void Gnss_Sdr_Valve::write_dump(const void* items, uint64_t nitems)
+{
+    if (d_dump_file.is_open())
+        {
+            d_dump_file.write(static_cast<const char*>(items), static_cast<std::streamsize>(nitems * input_signature()->sizeof_stream_item(0)));
+            check_dump();
+        }
+}
+
+
+void Gnss_Sdr_Valve::flush_dump()
+{
+    if (d_dump_file.is_open())
+        {
+            d_dump_file.flush();
+            check_dump();
+        }
+}
+
+
+void Gnss_Sdr_Valve::check_dump()
+{
+    if (!d_dump_file)
+        {
+            // reported once: the file is closed and the receiver goes on without the dump
+            LOG(WARNING) << "Valve: error writing to the dump file " << d_dump_filename
+                         << ". The dump stops here and the file is incomplete.";
+            d_dump_file.close();
+        }
+}
+
+
+bool Gnss_Sdr_Valve::stop()
+{
+    flush_dump();
+    return true;
+}
+
+
 int Gnss_Sdr_Valve::work(int noutput_items,
     gr_vector_const_void_star& input_items,
     gr_vector_void_star& output_items)
@@ -89,6 +141,7 @@ int Gnss_Sdr_Valve::work(int noutput_items,
             if (d_ncopied_items >= d_nitems)
                 {
                     LOG(INFO) << "Stopping receiver, " << d_ncopied_items << " samples processed";
+                    flush_dump();  // the dump is complete before the receiver is told to stop
                     if (!DeterministicClock::instance().enabled())
                         {
                             d_queue->push(pmt::make_any(command_event_make(200, 0)));
@@ -110,6 +163,7 @@ int Gnss_Sdr_Valve::work(int noutput_items,
                 {
                     std::memcpy(output_items[ch], input_items[ch], n * input_signature()->sizeof_stream_item(ch));
                 }
+            write_dump(input_items[0], n);
             d_ncopied_items += n;
             return n;
         }
@@ -122,5 +176,6 @@ int Gnss_Sdr_Valve::work(int noutput_items,
         {
             std::memcpy(output_items[ch], input_items[ch], noutput_items * input_signature()->sizeof_stream_item(ch));
         }
+    write_dump(input_items[0], static_cast<uint64_t>(noutput_items));
     return noutput_items;
 }

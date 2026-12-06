@@ -79,6 +79,7 @@ class Pvt_Conf;
 class Rinex_Printer;
 class Rtcm_Printer;
 class An_Packet_Printer;
+class Has_Csv_Printer;
 class Has_Simple_Printer;
 class Rtklib_Solver;
 class rtklib_pvt_gs;
@@ -206,6 +207,9 @@ private:
 
     void msg_handler_osnma(const pmt::pmt_t& msg);
 
+    // Whether a Galileo I/NAV ephemeris was decoded from navigation bits verified by OSNMA
+    bool is_verified_by_osnma(const Galileo_Ephemeris& ephemeris) const;
+
     void initialize_and_apply_carrier_phase_offset();
 
     void apply_rx_clock_offset(std::map<int, Gnss_Synchro>& observables_map,
@@ -313,6 +317,7 @@ private:
     std::unique_ptr<Rtcm_Printer> d_rtcm_printer;
     std::unique_ptr<Monitor_Pvt_Udp_Sink> d_udp_sink_ptr;
     std::unique_ptr<Monitor_Ephemeris_Udp_Sink> d_eph_udp_sink_ptr;
+    std::unique_ptr<Has_Csv_Printer> d_has_csv_printer;
     std::unique_ptr<Has_Simple_Printer> d_has_simple_printer;
     std::unique_ptr<An_Packet_Printer> d_an_printer;
 
@@ -331,7 +336,9 @@ private:
     std::map<int, Gnss_Synchro> d_gnss_observables_map;
     std::map<int, Gnss_Synchro> d_gnss_observables_map_t0;
     std::map<int, Gnss_Synchro> d_gnss_observables_map_t1;
-    std::map<uint32_t, std::map<uint32_t, uint64_t>> d_auth_nav_data_map;
+    std::map<uint32_t, std::map<std::string, uint64_t>> d_auth_nav_data_map;  // [PRN][I/NAV bits verified by OSNMA] -> GST of the verified data
+    uint64_t d_auth_galileo_iono_gst{0};                                      // GST of the verified data that hold the ionospheric model in use
+    uint64_t d_auth_galileo_utc_model_gst{0};                                 // GST of the verified data that hold the UTC model in use
 
     std::queue<GnssTime> d_TimeChannelTagTimestamps;
 
@@ -409,6 +416,7 @@ private:
     uint64_t d_ntrip_snapshot_generation = 0;
     int d_last_solution_status;
 
+    const bool d_ppp_mode;  // PPP positioning mode: a solution with fixed ambiguities is a PPP one
     bool d_dump;
     const bool d_dump_mat;
     const bool d_rinex_output_enabled;

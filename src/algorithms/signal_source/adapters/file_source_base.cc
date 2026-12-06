@@ -33,6 +33,7 @@
 #include <algorithm>  // for std::max
 #include <cmath>      // for ceil, floor
 #include <iostream>   // for std::cout, std:cerr
+#include <stdexcept>  // for std::runtime_error
 #include <utility>    // for std::move
 
 #if USE_GLOG_AND_GFLAGS
@@ -334,6 +335,12 @@ int64_t FileSourceBase::sampling_frequency() const
 }
 
 
+uint64_t FileSourceBase::header_size() const
+{
+    return header_size_;
+}
+
+
 uint64_t FileSourceBase::samples() const
 {
     return samples_;
@@ -433,12 +440,20 @@ uint64_t FileSourceBase::computeSamplesInFile() const
      */
     const auto tail = static_cast<uint64_t>(std::ceil(minimum_tail_s_ * sampling_frequency()));
 
-    if (tail > size)
+    // The samples to process are counted at the output of source(): if there
+    // is some kind of compression/encoding, figure out the uncompressed number
+    // of samples
+    const auto samples_in_file = static_cast<uint64_t>(std::floor(packetsPerSample() * size / item_size()));
+
+    // samplesToSkip() counts items of the file
+    const auto skipped_samples = static_cast<uint64_t>(std::ceil(to_skip * packetsPerSample()));
+
+    if (samples_in_file == 0 || tail > samples_in_file)
         {
-            std::cout << "Warning: file " << filename() << " has " << size << " samples (it is too short).\n";
+            std::cout << "Warning: file " << filename() << " has " << samples_in_file << " samples (it is too short).\n";
             return 1;
         }
-    if (to_skip + tail > size)
+    if (skipped_samples + tail > samples_in_file)
         {
             std::cout << "Warning: " << role_ << ".seconds_to_skip is larger than file duration.\n";
             return 1;
@@ -447,16 +462,15 @@ uint64_t FileSourceBase::computeSamplesInFile() const
     // if configured with 0 samples (read the whole file), figure out how many samples are in the file, and go from there
     if (n_samples == 0)
         {
-            // if there is some kind of compression/encoding, figure out the uncompressed number of samples
-            n_samples = std::floor(packetsPerSample() * size / item_size());
+            n_samples = samples_in_file;
 
             DLOG(INFO) << "Total samples in the file= " << n_samples;
             std::cout << "Processing file " << filename() << ", which contains " << n_samples << " samples (" << size << " bytes)\n";
 
-            if (n_samples > (to_skip + tail))
+            if (n_samples > (skipped_samples + tail))
                 {
                     // process all the samples available in the file excluding the hearder and the tail
-                    n_samples -= to_skip + tail;
+                    n_samples -= skipped_samples + tail;
                 }
             else
                 {
@@ -467,13 +481,19 @@ uint64_t FileSourceBase::computeSamplesInFile() const
         }
     else
         {
-            if (n_samples > size - to_skip - tail)
+            // A file that is repeated has no end. Otherwise, do not wait for
+            // samples that the file does not hold.
+            if (!repeat())
                 {
-                    std::cout << "Warning: file " << filename() << " has " << size - to_skip
-                              << " samples, but " << role_ << ".samples has been set to " << n_samples << ".\n"
-                              << " Setting " << role_ << ".samples to " << size - to_skip - tail
-                              << " (" << to_skip << " samples skipped at header and " << tail << " samples skipped at the tail).\n";
-                    n_samples = size - to_skip - tail;
+                    const uint64_t samples_available = samples_in_file > (skipped_samples + tail) ? samples_in_file - skipped_samples - tail : 1;
+                    if (n_samples > samples_available)
+                        {
+                            std::cout << "Warning: file " << filename() << " has " << samples_in_file
+                                      << " samples, but " << role_ << ".samples has been set to " << n_samples << ".\n"
+                                      << " Setting " << role_ << ".samples to " << samples_available
+                                      << " (" << skipped_samples << " samples skipped at header and " << tail << " samples skipped at the tail).\n";
+                            n_samples = samples_available;
+                        }
                 }
             std::cout << "Processing " << n_samples << " samples from file " << filename() << '\n';
         }
@@ -557,8 +577,15 @@ gr::blocks::throttle::sptr FileSourceBase::create_throttle()
     if (enable_throttle_control_)
         {
             // if we are throttling...
-            throttle_ = gr::blocks::throttle::make(source_item_size(), sampling_frequency());
-            DLOG(INFO) << "throttle(" << throttle_->unique_id() << ")";
+            // The throttle counts items at the output of source(). Interleaved
+            // item types (ishort, ibyte) carry two items per complex sample,
+            // unless the source chain already delivers one item per sample
+            // (the size of its items then differs from the one of the file).
+            const size_t throttle_item_size = source_item_size();
+            const bool two_items_per_sample = is_complex() && (throttle_item_size == item_size());
+            const double items_per_second = static_cast<double>(sampling_frequency()) * (two_items_per_sample ? 2.0 : 1.0);
+            throttle_ = gr::blocks::throttle::make(throttle_item_size, items_per_second);
+            DLOG(INFO) << "throttle(" << throttle_->unique_id() << ") at " << items_per_second << " items per second";
 
             // enable subclass hooks
             create_throttle_hook();
@@ -581,7 +608,18 @@ gnss_shared_ptr<gr::block> FileSourceBase::create_valve()
                 {
                     n_streams = source_output_signature->min_streams();
                 }
-            valve_ = gnss_sdr_make_valve(source_output_signature->sizeof_stream_item(0), samples(), queue_, true, n_streams);
+            auto valve = gnss_sdr_make_valve(source_output_signature->sizeof_stream_item(0), samples(), queue_, true, n_streams);
+            if (dump_)
+                {
+                    // The valve writes the samples that pass through it. A file
+                    // sink connected to its output could be stopped before
+                    // writing the last ones.
+                    if (!valve->dump_to_file(dump_filename_))
+                        {
+                            throw std::runtime_error("can't open file " + dump_filename_);
+                        }
+                }
+            valve_ = std::move(valve);
             DLOG(INFO) << "valve(" << valve_->unique_id() << ")";
 
             // enable subclass hooks
@@ -593,7 +631,7 @@ gnss_shared_ptr<gr::block> FileSourceBase::create_valve()
 
 gr::blocks::file_sink::sptr FileSourceBase::create_sink()
 {
-    if (dump_)
+    if (dump_ && !valve_)  // with a valve, it is the valve that writes the dump
         {
             sink_ = gr::blocks::file_sink::make(source_item_size(), dump_filename_.c_str());
             DLOG(INFO) << "file_sink(" << sink_->unique_id() << ")";
@@ -604,17 +642,19 @@ gr::blocks::file_sink::sptr FileSourceBase::create_sink()
     return sink_;
 }
 
+
 SensorDataSource::sptr FileSourceBase::create_sensor_data_source()
 {
     if (sensor_data_source_configuration_.is_enabled())
         {
-            if (is_complex_)
+            const size_t sensor_item_size = source_item_size();
+            if (is_complex_ && (sensor_item_size == item_size_))
                 {
                     sensor_data_source_configuration_.set_items_per_sample(2);
                 }
             sensor_data_source_ = gnss_make_shared<SensorDataSource>(
                 sensor_data_source_configuration_,
-                gr::io_signature::make(1, 1, item_size_));
+                gr::io_signature::make(1, 1, sensor_item_size));
             DLOG(INFO) << "sensor_data_source(" << sensor_data_source_->unique_id() << ")";
         }
     return sensor_data_source_;

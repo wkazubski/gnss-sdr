@@ -132,6 +132,9 @@ All notable changes to GNSS-SDR will be documented in this file.
   Galileo E5a and E5b, and QZSS L5 signals, which did not remove the secondary
   code from the symbols delivered to the telemetry decoder. This weakened them,
   and left the Galileo E5b carrier phase half a cycle off.
+- Fixed the BeiDou B1C telemetry decoder when the data component is tracked
+  (`Tracking_1D.track_pilot=false`). It never synchronized to the B-CNAV1
+  frames, so those channels delivered no navigation data.
 
 ### Improvements in Efficiency:
 
@@ -253,6 +256,23 @@ All notable changes to GNSS-SDR will be documented in this file.
   (`PVT.rinex_version=2`), which since v0.0.21 were written with the RINEX 3
   record identifier and a four-digit year. Epochs with more than 12 satellites
   now use continuation lines.
+- Added the output of Galileo HAS corrections in CSV files, in the format of the
+  [Galileo HAS Parser](https://github.com/borioda/HAS-decoding), except that all
+  the files have a `maskID` column with the Mask ID of the message, and the code
+  and phase biases files have no `gnssIOD` column, since the biases do not refer
+  to an issue of broadcast navigation data. Receivers with Galileo E6 write them
+  with `PVT.has_csv_output_enabled=true` (default: `false`), in the folder set
+  by `PVT.has_output_file_path`. Thanks to Jorge García Mateos for his advice
+  and feedback on the HAS CSV output.
+- Fixed the time tags of the RINEX observation files written by BeiDou-only
+  receivers. They are labelled as BeiDou Time (BDT) but were written in GPS
+  time, 14 s ahead. The transmission times of the BeiDou ionospheric and time
+  offset records of RINEX 4.02 navigation files are now given in BDT as well.
+  Note that RTKLIB does not convert the epochs of BDT-labelled observation files
+  to GPS time. Contributed by @Doct0rLu.
+- The `TIME OF FIRST OBS` record of RINEX observation files now holds the time
+  of the first epoch written in the file, instead of the time of the first
+  position fix.
 
 ### Improvements in Maintainability:
 
@@ -306,6 +326,21 @@ All notable changes to GNSS-SDR will be documented in this file.
   one epoch. The solution now uses the first 64 and a warning is logged.
 - Fixed the RTK solution, which ignored base station observations when rover and
   base observations added up to more than 64.
+- Fixed the Galileo OSNMA strict mode (`GNSS-SDR.osnma_mode=strict`), which
+  accepted any I/NAV ephemeris with the satellite and issue of data of an
+  authenticated one. An ephemeris is now used only if it was decoded from the
+  very navigation bits that OSNMA verified, and the Galileo ionospheric and UTC
+  models are taken from those bits. Also, the authentication of the timing
+  parameters of a satellite no longer extends to its ephemeris. Reported by Ugur
+  Celik.
+- In the Galileo OSNMA strict mode, `PVT.iono_model=Broadcast` no longer uses
+  the Klobuchar coefficients broadcast by GPS or QZSS, which OSNMA does not
+  authenticate, but default ones.
+- Fixed the BeiDou B1C telemetry decoder when it recovers the B-CNAV1 frame
+  synchronization after a failed frame. It could then deliver a time of week 18
+  s or 1 ms off, or never synchronize again, depending on where the frame
+  boundaries fell and on the level of the pilot prompt. The decoder now only
+  decodes whole frames, taken from the data correlator.
 
 ### Improvements in Reproducibility:
 
@@ -407,6 +442,15 @@ All notable changes to GNSS-SDR will be documented in this file.
   one record per symbol. This stores the prompt correlator output of the code
   periods inside a symbol (for instance, each of the 20 periods of a GPS L1 C/A
   bit). The record layout does not change.
+- Fixed the replay rate of `File_Signal_Source`, `File_Timestamp_Signal_Source`,
+  and `Multichannel_File_Signal_Source` with
+  `SignalSource.enable_throttle_control=true` for the interleaved item types
+  `ishort` and `ibyte`, which were played at half the rate set in
+  `SignalSource.sampling_frequency`.
+- Fixed several defects in the file, RTL-TCP, UDP, FIFO and ZeroMQ signal
+  sources, among them receiver hangs, wrong sample counts and lost samples.
+  `Fifo_Signal_Source` now writes its dump to `SignalSource.dump_filename`,
+  without the `.bin` suffix.
 
 See the definitions of concepts and metrics at
 https://gnss-sdr.org/design-forces/

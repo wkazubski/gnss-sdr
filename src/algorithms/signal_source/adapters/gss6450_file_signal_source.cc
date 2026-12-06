@@ -27,6 +27,8 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <stdexcept>
+#include <string>
 #include <utility>
 
 #if USE_GLOG_AND_GFLAGS
@@ -186,7 +188,7 @@ GSS6450FileSignalSource::GSS6450FileSignalSource(const ConfigurationInterface* c
         }
     DLOG(INFO) << "file_source(" << file_source_->unique_id() << ")";
 
-    if (samples_ == 0)  // read all file
+    if (samples_ == 0 || !repeat_)  // read all file, or do not go beyond its end
         {
             /*!
              * BUG workaround: The GNU Radio file source does not stop the receiver after reaching the End of File.
@@ -206,11 +208,15 @@ GSS6450FileSignalSource::GSS6450FileSignalSource(const ConfigurationInterface* c
                     std::cout << "file_signal_source: Unable to open the samples file " << filename_.c_str() << '\n';
                     LOG(ERROR) << "file_signal_source: Unable to open the samples file " << filename_.c_str();
                 }
-            std::streamsize ss = std::cout.precision();
-            std::cout << std::setprecision(16);
-            std::cout << "Processing file " << filename_ << ", which contains " << size << " [bytes]\n";
-            std::cout.precision(ss);
+            if (samples_ == 0)
+                {
+                    std::streamsize ss = std::cout.precision();
+                    std::cout << std::setprecision(16);
+                    std::cout << "Processing file " << filename_ << ", which contains " << size << " [bytes]\n";
+                    std::cout.precision(ss);
+                }
 
+            uint64_t samples_to_process = 0;  // nothing if the file is empty or bytes_to_skip goes beyond its end
             if (size > 0)
                 {
                     const auto bytes_available = static_cast<int64_t>(size) - bytes_to_skip_;
@@ -218,8 +224,19 @@ GSS6450FileSignalSource::GSS6450FileSignalSource(const ConfigurationInterface* c
                         {
                             const auto samples_available = static_cast<uint64_t>(floor(static_cast<double>(bytes_available) / (sample_size_byte * static_cast<double>(n_channels_))));
                             const auto samples_to_trim = static_cast<uint64_t>(ceil(0.002 * static_cast<double>(sampling_frequency_)));
-                            samples_ = samples_available > samples_to_trim ? samples_available - samples_to_trim : samples_available;
+                            // the valve needs samples after the last one to stop the receiver: nothing if the file is shorter than the tail
+                            samples_to_process = samples_available > samples_to_trim ? samples_available - samples_to_trim : 0;
                         }
+                }
+            if (samples_ == 0)
+                {
+                    samples_ = samples_to_process;
+                }
+            else if (samples_ > samples_to_process)
+                {
+                    LOG(WARNING) << role << ".samples=" << samples_ << " goes beyond the end of file " << filename_
+                                 << " (" << role << ".bytes_to_skip=" << bytes_to_skip_ << "). Processing " << samples_to_process << " samples.";
+                    samples_ = samples_to_process;
                 }
         }
 
@@ -234,12 +251,19 @@ GSS6450FileSignalSource::GSS6450FileSignalSource(const ConfigurationInterface* c
 
     for (int32_t i = 0; i < n_channels_; i++)
         {
-            valve_vec_.emplace_back(gnss_sdr_make_valve(sizeof(gr_complex), samples_, queue, true, 1));
+            auto valve = gnss_sdr_make_valve(sizeof(gr_complex), samples_, queue, true, 1);
             if (dump_)
                 {
-                    std::string tmp_str = dump_filename_ + "_ch" + std::to_string(i);
-                    sink_vec_.push_back(gr::blocks::file_sink::make(sizeof(gr_complex), tmp_str.c_str()));
+                    // The valve writes the samples that pass through it. A file
+                    // sink connected to its output could be stopped before
+                    // writing the last ones.
+                    const std::string dump_filename = dump_filename_ + "_ch" + std::to_string(i);
+                    if (!valve->dump_to_file(dump_filename))
+                        {
+                            throw std::runtime_error("can't open file " + dump_filename);
+                        }
                 }
+            valve_vec_.emplace_back(std::move(valve));
             if (enable_throttle_control_)
                 {
                     throttle_vec_.push_back(gr::blocks::throttle::make(sizeof(gr_complex), sampling_frequency_));
@@ -575,10 +599,6 @@ void GSS6450FileSignalSource::connect(gr::top_block_sptr top_block)
                         {
                             top_block->connect(unpack_gss6450_vec_.at(i), 0, valve_vec_.at(i), 0);
                         }
-                    if (dump_)
-                        {
-                            top_block->connect(valve_vec_.at(i), 0, sink_vec_.at(i), 0);
-                        }
 
                     top_block->connect(valve_vec_.at(i), 0, null_sinks_.at(i), 0);
                 }
@@ -633,10 +653,6 @@ void GSS6450FileSignalSource::disconnect(gr::top_block_sptr top_block)
                     else
                         {
                             top_block->disconnect(unpack_gss6450_vec_.at(i), 0, valve_vec_.at(i), 0);
-                        }
-                    if (dump_)
-                        {
-                            top_block->disconnect(valve_vec_.at(i), 0, sink_vec_.at(i), 0);
                         }
 
                     top_block->disconnect(valve_vec_.at(i), 0, null_sinks_.at(i), 0);

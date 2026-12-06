@@ -17,6 +17,9 @@
 #include "zmq_signal_source.h"
 #include "configuration_interface.h"
 #include "gnss_sdr_string_literals.h"
+#include <exception>
+#include <iostream>
+#include <stdexcept>
 
 #if USE_GLOG_AND_GFLAGS
 #include <glog/logging.h>
@@ -44,11 +47,30 @@ ZmqSignalSource::ZmqSignalSource(const ConfigurationInterface* configuration,
     auto property = role + ".endpoint"s;
     auto endpoint = configuration->property(property, ""s);
 
+    if (vlen < 1)
+        {
+            throw std::invalid_argument("ZMQ_Signal_Source: " + role + ".vlen must be 1 or greater, it is " + std::to_string(vlen));
+        }
+    if (timeout_ms < 0)
+        {
+            // GNU Radio's block would wait for a message with no time limit, and
+            // the receiver could not be stopped while none arrives.
+            throw std::invalid_argument("ZMQ_Signal_Source: " + role + ".timeout_ms must not be negative, it is " + std::to_string(timeout_ms));
+        }
+
     if (!endpoint.empty())
         {
             LOG(INFO) << "Connecting to ZMQ pub at " << endpoint;
-            // work around gnuradio interface const-deficiency
-            d_source_block = gr::zeromq::sub_source::make(d_item_size, vlen, const_cast<char*>(endpoint.data()), timeout_ms, pass_tags, hwm);
+            try
+                {
+                    // work around gnuradio interface const-deficiency
+                    d_source_block = gr::zeromq::sub_source::make(d_item_size, vlen, const_cast<char*>(endpoint.data()), timeout_ms, pass_tags, hwm);
+                }
+            catch (const std::exception& e)
+                {
+                    // ZeroMQ only says "Invalid argument" for an endpoint it cannot use
+                    throw std::invalid_argument("ZMQ_Signal_Source: cannot connect to " + property + "=" + endpoint + ": " + e.what());
+                }
 
             // work around another bug. GNU Radio passes tags through the ZMQ block
             // unconditionally if pass_tags is true, but that flag controls protocol more
@@ -73,26 +95,24 @@ auto ZmqSignalSource::item_size() -> size_t { return d_item_size; }
 
 auto ZmqSignalSource::connect(gr::top_block_sptr top_block) -> void
 {
+    top_block->connect(d_source_block, 0, d_vec_block, 0);
+
     if (d_dump)
         {
             d_dump_sink = gr::blocks::file_sink::make(item_size(), d_dump_filename.data());
-            top_block->connect(get_right_block(), 0, d_dump_sink, 0);
+            top_block->connect(d_vec_block, 0, d_dump_sink, 0);
         }
-
-    top_block->connect(d_source_block, 0, d_vec_block, 0);
 }
 
 
 auto ZmqSignalSource::disconnect(gr::top_block_sptr top_block) -> void
 {
-    if (d_dump)
+    if (d_dump_sink)
         {
-            top_block->disconnect(d_dump_sink);
+            top_block->disconnect(d_vec_block, 0, d_dump_sink, 0);
         }
 
-    // this might be redundant
-    top_block->disconnect(d_vec_block);
-    top_block->disconnect(d_source_block);
+    top_block->disconnect(d_source_block, 0, d_vec_block, 0);
 }
 
 
