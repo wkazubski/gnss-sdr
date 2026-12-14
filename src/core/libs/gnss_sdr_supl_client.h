@@ -20,16 +20,23 @@
 #ifndef GNSS_SDR_SUPL_CLIENT_H
 #define GNSS_SDR_SUPL_CLIENT_H
 
+#if !USE_SUPL_LPP
 extern "C"
 {
 #include "supl.h"
 }
+#endif
 #include "agnss_ref_location.h"
 #include "agnss_ref_time.h"
+#include "beidou_dnav_almanac.h"
+#include "beidou_dnav_ephemeris.h"
+#include "beidou_dnav_iono.h"
+#include "beidou_dnav_utc_model.h"
 #include "galileo_almanac.h"
 #include "galileo_ephemeris.h"
 #include "galileo_iono.h"
 #include "galileo_utc_model.h"
+#include "glonass_gnav_almanac.h"
 #include "glonass_gnav_ephemeris.h"
 #include "glonass_gnav_utc_model.h"
 #include "gps_acq_assist.h"
@@ -39,6 +46,7 @@ extern "C"
 #include "gps_ephemeris.h"
 #include "gps_iono.h"
 #include "gps_utc_model.h"
+#include "qzss_utc_model.h"
 #include <cstdint>
 #include <fstream>
 #include <map>
@@ -63,19 +71,41 @@ public:
     std::string server_name;
     int server_port;
     int request;
+#if USE_SUPL_LPP
+    // Systems to ask for, and connection timeout
+    bool use_gps;
+    bool use_galileo;
+    bool use_glonass;
+    bool use_beidou;
+    bool use_qzss;
+    int timeout_ms;
+    // Cell sent to the server: "GSM" (LAC and CI of get_assistance), "LTE" or "NR"
+    std::string cell_type;
+    int mnc_digits;         // LTE and NR: 2 or 3
+    int64_t tac;            // LTE: 16 bits. NR: 24 bits
+    int64_t cell_identity;  // LTE: ECI, 28 bits. NR: NCI, 36 bits
+    int pci;                // LTE and NR: physical cell identity
+    int nr_arfcn;           // NR
+    // Galileo F/NAV ephemeris; gal_ephemeris_map holds the I/NAV ones
+    std::map<int, Galileo_Ephemeris> gal_fnav_ephemeris_map;
+#endif
     // ephemeris map
     std::map<int, Gps_Ephemeris> gps_ephemeris_map;
     std::map<int, Galileo_Ephemeris> gal_ephemeris_map;
     std::map<int, Gps_CNAV_Ephemeris> gps_cnav_ephemeris_map;
     std::map<int, Glonass_Gnav_Ephemeris> glonass_gnav_ephemeris_map;
+    std::map<int, Beidou_Dnav_Ephemeris> bds_dnav_ephemeris_map;
 
     // almanac map
     std::map<int, Gps_Almanac> gps_almanac_map;
     std::map<int, Galileo_Almanac> gal_almanac_map;
+    std::map<int, Glonass_Gnav_Almanac> glonass_gnav_almanac_map;
+    std::map<int, Beidou_Dnav_Almanac> bds_dnav_almanac_map;
 
     // ionospheric model
     Gps_Iono gps_iono;
     Galileo_Iono gal_iono;
+    Beidou_Dnav_Iono bds_dnav_iono;
     // reference time
     Agnss_Ref_Time gps_time;
     // UTC model
@@ -83,6 +113,8 @@ public:
     Galileo_Utc_Model gal_utc;
     Gps_CNAV_Utc_Model gps_cnav_utc;
     Glonass_Gnav_Utc_Model glo_gnav_utc;
+    Beidou_Dnav_Utc_Model bds_dnav_utc;
+    Qzss_Utc_Model qzss_utc;
     // reference location
     Agnss_Ref_Location gps_ref_loc;
     // Acquisition Assistance map
@@ -98,11 +130,13 @@ public:
      */
     int get_assistance(int i_mcc, int i_mns, int i_lac, int i_ci);
 
+#if !USE_SUPL_LPP
     /*
      * \brief Read the received SUPL data and stores it into the corresponding class members (gps_ephemeris_map, gps_almanac_map, gps_iono, gps_time, gps_utc, gps_acq_map, and gps_ref_loc)
      *
      */
     void read_supl_data();
+#endif
 
     /*!
      * \brief Read GPS NAV ephemeris map from XML file
@@ -250,20 +284,41 @@ public:
     bool save_ref_location_xml(const std::string& file_name,
         Agnss_Ref_Location& ref_location);
 
+    /*!
+     * \brief Read and write XML files with BeiDou D1/D2 ephemeris, ionospheric
+     * model, UTC model and almanac, the GLONASS almanac and the QZSS UTC model
+     */
+    bool load_bds_dnav_ephemeris_xml(const std::string& file_name);
+    bool save_bds_dnav_ephemeris_map_xml(const std::string& file_name, const std::map<int, Beidou_Dnav_Ephemeris>& eph_map);
+    bool load_bds_dnav_iono_xml(const std::string& file_name);
+    bool save_bds_dnav_iono_xml(const std::string& file_name, const Beidou_Dnav_Iono& iono);
+    bool load_bds_dnav_utc_xml(const std::string& file_name);
+    bool save_bds_dnav_utc_xml(const std::string& file_name, const Beidou_Dnav_Utc_Model& utc);
+    bool load_bds_dnav_almanac_xml(const std::string& file_name);
+    bool save_bds_dnav_almanac_xml(const std::string& file_name, const std::map<int, Beidou_Dnav_Almanac>& almanac_map);
+    bool load_glo_gnav_almanac_xml(const std::string& file_name);
+    bool save_glo_gnav_almanac_xml(const std::string& file_name, const std::map<int, Glonass_Gnav_Almanac>& almanac_map);
+    bool load_qzss_utc_xml(const std::string& file_name);
+    bool save_qzss_utc_xml(const std::string& file_name, const Qzss_Utc_Model& utc);
+
+#if !USE_SUPL_LPP
     /*
      * Prints SUPL data to std::cout. Use it for debug purposes only.
      */
     void print_assistance();
+#endif
 
 private:
     static bool is_gps_lnav_prn(uint32_t prn);
     static bool is_qzss_lnav_prn(uint32_t prn);
     static void restore_gps_lnav_ephemeris_metadata(Gps_Ephemeris& ephemeris);
     bool read_gal_almanac_from_gsa(const std::string& file_name);
+#if !USE_SUPL_LPP
     // assistance protocol structure
     supl_ctx_t ctx{};
     // assistance data
     supl_assist_t assist{};
+#endif
     // GSM CELL INFO
     int mcc;
     int mns;

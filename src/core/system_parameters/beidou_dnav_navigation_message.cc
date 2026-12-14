@@ -98,6 +98,44 @@ bool Beidou_Dnav_Navigation_Message::d1_ephemeris_sow_is_consistent() const
 }
 
 
+void Beidou_Dnav_Navigation_Message::set_satellite_PRN(uint32_t prn)
+{
+    i_satellite_PRN = prn;
+    flag_d1_sf1 = false;
+    flag_d1_sf2 = false;
+    flag_d1_sf3 = false;
+    clear_d2_ephemeris_page_flags();
+    d_ephemeris_delivered = false;
+    flag_klobuchar_received = false;
+    // Almanacs wait for the week number and the AmEpID of this satellite
+    flag_new_almanac = false;
+    flag_almanac_week_valid = false;
+    i_AmEpID = 0;
+}
+
+
+bool Beidou_Dnav_Navigation_Message::ephemeris_differs_from_delivered(double toe) const
+{
+    return d_ephemeris_delivered == false ||
+           d_delivered_toe != toe ||
+           d_delivered_toc != d_Toc ||
+           d_delivered_aode != d_AODE ||
+           d_delivered_aodc != d_AODC ||
+           d_delivered_health != i_SV_health;
+}
+
+
+void Beidou_Dnav_Navigation_Message::remember_delivered_ephemeris(double toe)
+{
+    d_delivered_toe = toe;
+    d_delivered_toc = d_Toc;
+    d_delivered_aode = d_AODE;
+    d_delivered_aodc = d_AODC;
+    d_delivered_health = i_SV_health;
+    d_ephemeris_delivered = true;
+}
+
+
 bool Beidou_Dnav_Navigation_Message::d2_ephemeris_page_is_expected(int32_t page_ID, double sow)
 {
     if (page_ID < 1 || page_ID > 10)
@@ -369,7 +407,11 @@ void Beidou_Dnav_Navigation_Message::decode_d2_iono_grid(
         }
 
     flag_iono_grid_valid = true;
-    flag_iono_valid = true;
+    // The grid is delivered with the Klobuchar coefficients of this satellite
+    if (flag_klobuchar_received)
+        {
+            flag_iono_valid = true;
+        }
 }
 
 
@@ -461,6 +503,7 @@ int32_t Beidou_Dnav_Navigation_Message::d1_subframe_decoder(std::string const& s
             // Set system flags for message reception
             flag_d1_sf1 = true;
             flag_iono_valid = true;
+            flag_klobuchar_received = true;
             flag_new_SOW_available = true;
 
             break;
@@ -706,6 +749,7 @@ int32_t Beidou_Dnav_Navigation_Message::d2_subframe_decoder(std::string const& s
                     // Set system flags for message reception
                     flag_sf1_p2 = true;
                     flag_iono_valid = true;
+                    flag_klobuchar_received = true;
                     flag_new_SOW_available = true;
 
                     break;
@@ -1249,15 +1293,15 @@ bool Beidou_Dnav_Navigation_Message::have_new_ephemeris()  // Check if we have a
                 (flag_sf1_p7 == true) && (flag_sf1_p8 == true) && (flag_sf1_p9 == true) &&
                 (flag_sf1_p10 == true))
                 {
-                    // if all ephemeris pages have the same IOD, then they belong to the same block
-                    if (d_previous_aode != d_AODE)
+                    // The pages are contiguous, so they belong to the same data set.
+                    // Deliver it if it is not the one delivered last.
+                    if (ephemeris_differs_from_delivered(d_Toe))
                         {
                             // Clear flags for all received pages
                             clear_d2_ephemeris_page_flags();
 
                             flag_eph_valid = true;
-                            // Update the time of ephemeris information
-                            d_previous_aode = d_AODE;
+                            remember_delivered_ephemeris(d_Toe);
 
                             return true;
                         }
@@ -1268,8 +1312,10 @@ bool Beidou_Dnav_Navigation_Message::have_new_ephemeris()  // Check if we have a
             if ((flag_d1_sf1 == true) && (flag_d1_sf2 == true) && (flag_d1_sf3 == true) &&
                 d1_ephemeris_sow_is_consistent() == true)
                 {
-                    // if all ephemeris pages have the same IOD, then they belong to the same block
-                    if (d_previous_aode != d_AODE)
+                    // The subframes are contiguous, so they belong to the same data
+                    // set. Deliver it if it is not the one delivered last.
+                    const double toe = (d_Toe_sf2 + d_Toe_sf3) * D1_TOE_LSB;
+                    if (ephemeris_differs_from_delivered(toe))
                         {
                             // Clear flags for all received subframes
                             flag_d1_sf1 = false;
@@ -1277,8 +1323,7 @@ bool Beidou_Dnav_Navigation_Message::have_new_ephemeris()  // Check if we have a
                             flag_d1_sf3 = false;
 
                             flag_eph_valid = true;
-                            // Update the time of ephemeris information
-                            d_previous_aode = d_AODE;
+                            remember_delivered_ephemeris(toe);
 
                             return true;
                         }

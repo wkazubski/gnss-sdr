@@ -217,6 +217,7 @@ void glonass_gnav_telemetry_decoder_gs::decode_string(const double *frame_symbol
 
 void glonass_gnav_telemetry_decoder_gs::set_satellite(const Gnss_Satellite &satellite)
 {
+    gr::thread::scoped_lock lock(d_setlock);  // require mutex with work function called by the scheduler
     d_satellite = Gnss_Satellite(satellite.get_system(), satellite.get_PRN());
     DLOG(INFO) << "Setting decoder Finite State Machine to satellite " << d_satellite;
     DLOG(INFO) << "Navigation Satellite set to " << d_satellite;
@@ -247,12 +248,10 @@ void glonass_gnav_telemetry_decoder_gs::reset()
     // Flag_valid_word would remain true with a TOW offset by the outage duration
     d_nav.set_flag_TOW_set(false);
     d_nav.set_flag_TOW_new(false);
-    // Drop partially decoded ephemeris strings so that strings received before
-    // the outage cannot be combined with strings of a different frame
-    d_nav.set_flag_ephemeris_str_1(false);
-    d_nav.set_flag_ephemeris_str_2(false);
-    d_nav.set_flag_ephemeris_str_3(false);
-    d_nav.set_flag_ephemeris_str_4(false);
+    // Strings received before the outage cannot be combined with later ones
+    d_nav.forget_received_strings();
+    d_nav.forget_delivered_ephemeris();
+    d_nav.forget_almanac_day();
     DLOG(INFO) << "Telemetry decoder reset for satellite " << d_satellite;
 }
 
@@ -260,6 +259,8 @@ void glonass_gnav_telemetry_decoder_gs::reset()
 int glonass_gnav_telemetry_decoder_gs::general_work(int noutput_items __attribute__((unused)), gr_vector_int &ninput_items __attribute__((unused)),
     gr_vector_const_void_star &input_items, gr_vector_void_star &output_items)
 {
+    gr::thread::scoped_lock lock(d_setlock);  // require mutex with the setters called by the control thread
+
     int32_t corr_value = 0;
     int32_t preamble_diff = 0;
 
