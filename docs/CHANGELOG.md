@@ -273,6 +273,25 @@ All notable changes to GNSS-SDR will be documented in this file.
 - The `TIME OF FIRST OBS` record of RINEX observation files now holds the time
   of the first epoch written in the file, instead of the time of the first
   position fix.
+- Added a `SoapySDR_Signal_Source` for RF front-ends with a
+  [SoapySDR](https://github.com/pothosware/SoapySDR) driver module (RTL-SDR,
+  HackRF, LimeSDR, Airspy, SDRplay, PlutoSDR, among others), with one or more RF
+  channels. It requires SoapySDR v0.8.1 or newer and the `-DENABLE_SOAPYSDR=ON`
+  building flag. A sample configuration file is provided at
+  `conf/RealTime_input/gnss-sdr_GPS_L1_SoapySDR.conf`.
+- Added an assisted GNSS client based on SUPL 2.0 with LPP, which takes the
+  place of the SUPL 1.0 with RRLP one. It retrieves ephemerides and ionospheric
+  and UTC models for GPS, Galileo, GLONASS, BeiDou and QZSS, and almanacs for
+  GPS, GLONASS and BeiDou. It is enabled with `GNSS-SDR.SUPL_enabled=true` in
+  the configuration file. The server is set with `GNSS-SDR.SUPL_server` and
+  `GNSS-SDR.SUPL_port`, and the systems with `GNSS-SDR.SUPL_systems` (by
+  default, those with configured channels). The cell reported to the server can
+  be a GSM, LTE or NR one (`GNSS-SDR.SUPL_cell_type`). The former client, which
+  only delivers GPS data, can still be built with the `-DENABLE_SUPL_LPP=OFF`
+  building flag.
+- The assistance data read from XML files (`GNSS-SDR.AGNSS_XML_enabled=true`)
+  now includes BeiDou B1I and B3I ephemerides, ionospheric and UTC models and
+  almanacs, GLONASS almanacs and the QZSS UTC model.
 
 ### Improvements in Maintainability:
 
@@ -341,6 +360,35 @@ All notable changes to GNSS-SDR will be documented in this file.
   s or 1 ms off, or never synchronize again, depending on where the frame
   boundaries fell and on the level of the pilot prompt. The decoder now only
   decodes whole frames, taken from the data correlator.
+- Fixed the `Pulse_Blanking_Filter`, which could zero all its output for good
+  after a sustained rise of the input power or a signal dropout, leaving the
+  receiver without satellites. It now estimates the noise floor again when most
+  of the recent samples were blanked, and logs the fraction of blanked samples.
+- Fixed the Galileo I/NAV decoder, which could deliver an ephemeris mixing words
+  of two satellites after a channel started tracking another satellite or
+  recovered from a loss of lock, causing position outages of about 30 s. The
+  Reed-Solomon recovery of the ephemeris no longer accepts pages that do not
+  belong together.
+- Fixed the Galileo I/NAV decoder, which could deliver almanacs combining words
+  of two almanac sets, so that a satellite got the mean anomaly, clock
+  correction and health status of another one. This happened in about half of
+  the tracks, depending on when they started.
+- Fixed the GPS L2C and Galileo E5a telemetry decoders, which could deliver an
+  ephemeris mixing messages of two satellites after a channel started tracking
+  another satellite.
+- Fixed the BeiDou B1I / B3I and GLONASS telemetry decoders, which did not
+  deliver the ephemeris of a satellite if the channel had already delivered the
+  one of another satellite with the same reference time. The BeiDou B1I / B3I
+  decoder now also delivers every new ephemeris data set of the satellite in
+  track, instead of only the first one in most cases.
+- Fixed the GLONASS telemetry decoder, which could deliver an ephemeris mixing
+  two data sets, or take the time from the previous frame, when a string was
+  lost. An ephemeris now requires strings 1 to 5 of the same frame. It could
+  also deliver half-received almanacs, and read a leap second announcement from
+  a string that does not carry it.
+- Fixed PVT outputs (console, RINEX, NMEA, GPX, monitor) dated one week back or
+  ahead for some seconds after the start of a new GPS / Galileo week, and for as
+  long as a satellite kept an ephemeris of the previous week.
 
 ### Improvements in Reproducibility:
 
@@ -451,6 +499,12 @@ All notable changes to GNSS-SDR will be documented in this file.
   sources, among them receiver hangs, wrong sample counts and lost samples.
   `Fifo_Signal_Source` now writes its dump to `SignalSource.dump_filename`,
   without the `.bin` suffix.
+- The log file now tells which tracked satellites are left out of the PVT
+  solution and why (no usable ephemeris, HAS do-not-use flag, elevation mask,
+  health, RAIM, and others), each time that set changes.
+- The log file now records the Doppler, code phase and test statistic (with its
+  threshold) of each successful acquisition, and the receiver clock drift of
+  each position fix shown.
 
 See the definitions of concepts and metrics at
 https://gnss-sdr.org/design-forces/

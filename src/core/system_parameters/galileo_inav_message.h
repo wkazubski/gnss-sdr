@@ -274,24 +274,17 @@ public:
     }
 
     /*
-     * \brief Initialize PRN field so we do not need to wait for page 4.
+     * \brief Initialize PRN field so we do not need to wait for page 4, and
+     * forget the words, flags and Reed-Solomon pages received so far, which
+     * could belong to another satellite or to an older issue of data.
      */
-    inline void init_PRN(uint32_t prn)
-    {
-        SV_ID_PRN_4 = prn;
-        flag_CED = false;
-        flag_rs_recovered_ephemeris_pending = false;
-        word_5_generation = 0U;
-        reduced_ced_word_5_generation = 0U;
-        rs_recovery_word_5_generation = 0U;
-        nma_msg.PRN = prn;
-        nma_msg.mack = std::array<uint32_t, 15>{};
-        nma_msg.hkroot = std::array<uint8_t, 15>{};
-        nma_msg.page_valid = std::array<uint8_t, 15>{};
-        nma_msg.page_validity_available = false;
-        page_position_in_inav_subframe = 255;
-        nma_position_filled = std::array<int8_t, 15>{};
-    }
+    void init_PRN(uint32_t prn);
+
+    /*
+     * \brief Forget the almanac words received so far, so that they are not
+     * combined with words of another set
+     */
+    void forget_almanac_words();
 
     /*
      * \brief Enable Reed-Solomon in Galileo E1B
@@ -519,6 +512,8 @@ private:
     bool flag_ephemeris_3{};    // Flag indicating that ephemeris 3/4 (word 3) have been received
     bool flag_ephemeris_4{};    // Flag indicating that ephemeris 4/4 (word 4) have been received
 
+    bool flag_ephemeris_word_5{};  // Flag indicating that word 5 is available to complete an ephemeris
+
     bool flag_iono_and_GST{};  // Flag indicating that ionospheric and GST parameters (word 5) have been received
     bool flag_iono_model_valid{};
     bool flag_TOW_5{};
@@ -533,6 +528,10 @@ private:
     bool flag_almanac_2{};    // Flag indicating that almanac 2/4 (word 8) have been received
     bool flag_almanac_3{};    // Flag indicating that almanac 3/4 (word 9) have been received
     bool flag_almanac_4{};    // Flag indicating that almanac 4/4 (word 10) have been received
+
+    uint32_t page_part_counter{};         // Page parts received so far
+    uint32_t almanac_word_7_page_part{};  // Page part in which the last word 7 was received
+    uint32_t almanac_word_9_page_part{};  // Page part in which the last word 9 was received
 
     bool flag_GGTO_1{};
     bool flag_GGTO_2{};

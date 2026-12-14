@@ -48,6 +48,59 @@ Galileo_Inav_Message::Galileo_Inav_Message()
 Galileo_Inav_Message::~Galileo_Inav_Message() = default;
 
 
+void Galileo_Inav_Message::forget_almanac_words()
+{
+    flag_almanac_1 = false;
+    flag_almanac_2 = false;
+    flag_almanac_3 = false;
+    flag_almanac_4 = false;
+}
+
+
+void Galileo_Inav_Message::init_PRN(uint32_t prn)
+{
+    SV_ID_PRN_4 = prn;
+    flag_CED = false;
+    flag_rs_recovered_ephemeris_pending = false;
+    word_5_generation = 0U;
+    reduced_ced_word_5_generation = 0U;
+    rs_recovery_word_5_generation = 0U;
+    nma_msg.PRN = prn;
+    nma_msg.mack = std::array<uint32_t, 15>{};
+    nma_msg.hkroot = std::array<uint8_t, 15>{};
+    nma_msg.page_valid = std::array<uint8_t, 15>{};
+    nma_msg.page_validity_available = false;
+    page_position_in_inav_subframe = 255;
+    nma_position_filled = std::array<int8_t, 15>{};
+
+    // The words received so far could come from another satellite. The issue of
+    // data does not tell them apart, since all the satellites broadcast the same
+    // IODnav at a given time, so they must not complete an ephemeris or an
+    // almanac with words of the satellite tracked from now on.
+    flag_ephemeris_1 = false;
+    flag_ephemeris_2 = false;
+    flag_ephemeris_3 = false;
+    flag_ephemeris_4 = false;
+    flag_all_ephemeris = false;
+    flag_ephemeris_word_5 = false;
+    flag_iono_and_GST = false;
+    forget_almanac_words();
+    flag_all_almanac = false;
+    rs_buffer = std::vector<uint8_t>(INAV_RS_BUFFER_LENGTH, 0);
+    inav_rs_pages = std::vector<int>(8, 0);
+    current_IODnav = 0;
+    current_IODnav_valid = false;
+    page_Even.clear();
+    reset_osnma_nav_bits_adkd0_12();
+    reset_osnma_nav_bits_adkd4();
+    eph_nav_bits_word_1.clear();
+    eph_nav_bits_word_2.clear();
+    eph_nav_bits_word_3.clear();
+    eph_nav_bits_word_4.clear();
+    eph_nav_bits_word_5.clear();
+}
+
+
 bool Galileo_Inav_Message::CRC_test(const std::bitset<GALILEO_DATA_FRAME_BITS>& bits, uint32_t checksum) const
 {
     CRC_Galileo_INAV_type CRC_Galileo;
@@ -143,6 +196,7 @@ bool Galileo_Inav_Message::read_navigation_bool(const std::bitset<GALILEO_DATA_J
 
 void Galileo_Inav_Message::split_page(std::string page_string, int32_t flag_even_word)
 {
+    page_part_counter++;
     if (page_string.at(0) == '1')  // if page is odd
         {
             const std::string& page_Odd = page_string;
@@ -238,7 +292,12 @@ void Galileo_Inav_Message::split_page(std::string page_string, int32_t flag_even
 // C: tells if W1-->W4 available from same block
 bool Galileo_Inav_Message::have_new_ephemeris()  // Check if we have a new ephemeris stored in the galileo navigation class
 {
-    if ((flag_ephemeris_1 == true) && (flag_ephemeris_2 == true) && (flag_ephemeris_3 == true) && (flag_ephemeris_4 == true) && (flag_iono_and_GST == true))
+    const bool word_5_available = flag_ephemeris_word_5;
+    if (flag_all_ephemeris == true)
+        {
+            flag_ephemeris_word_5 = false;  // word 5 only waits for the first ephemeris
+        }
+    if ((flag_ephemeris_1 == true) && (flag_ephemeris_2 == true) && (flag_ephemeris_3 == true) && (flag_ephemeris_4 == true) && (word_5_available == true))
         {
             // if all ephemeris pages have the same IOD, then they belong to the same block
             if ((IOD_nav_1 == IOD_nav_2) && (IOD_nav_3 == IOD_nav_4) && (IOD_nav_1 == IOD_nav_3))
@@ -248,6 +307,7 @@ bool Galileo_Inav_Message::have_new_ephemeris()  // Check if we have a new ephem
                     flag_ephemeris_2 = false;  // clear the flag
                     flag_ephemeris_3 = false;  // clear the flag
                     flag_ephemeris_4 = false;  // clear the flag
+                    flag_ephemeris_word_5 = false;
                     flag_all_ephemeris = true;
                     IOD_ephemeris = IOD_nav_1;
                     flag_rs_recovered_ephemeris_pending = false;
@@ -261,7 +321,12 @@ bool Galileo_Inav_Message::have_new_ephemeris()  // Check if we have a new ephem
         word_5_generation != rs_recovery_word_5_generation)
         {
             flag_rs_recovered_ephemeris_pending = false;
-            return true;
+            // Words received after the recovery could belong to a newer issue of data
+            if ((IOD_nav_1 == IOD_nav_2) && (IOD_nav_3 == IOD_nav_4) && (IOD_nav_1 == IOD_nav_3))
+                {
+                    return true;
+                }
+            flag_all_ephemeris = false;
         }
 
     if (enable_rs)
@@ -333,8 +398,71 @@ bool Galileo_Inav_Message::have_new_ephemeris()  // Check if we have a new ephem
                                 }
                         }
 
+                    const bool info_page_received = (inav_rs_pages[0] + inav_rs_pages[1] + inav_rs_pages[2] + inav_rs_pages[3]) != 0;
+                    if (!info_page_received)
+                        {
+                            // c_{0,0} holds the type of Word 1 and the two LSBs of IODnav,
+                            // which the parity words also carry
+                            const std::array<uint8_t, 4> parity_iodnav_lsbs = {{IODnav_LSB17, IODnav_LSB18, IODnav_LSB19, IODnav_LSB20}};
+                            for (size_t i = 0; i < parity_iodnav_lsbs.size(); i++)
+                                {
+                                    if (inav_rs_pages[4 + i] != 0)
+                                        {
+                                            rs_buffer[0] = static_cast<uint8_t>(4 + parity_iodnav_lsbs[i] % 4);
+                                            break;
+                                        }
+                                }
+                        }
+
                     // Decode rs_buffer
+                    const std::vector<uint8_t> received_buffer = rs_buffer;
                     int result = rs->decode(rs_buffer, erasure_positions);
+                    if (result >= 0)
+                        {
+                            // All the pages in the buffer passed their CRC, so the decoder
+                            // is only expected to fill in the erasures. If it changes a
+                            // received octet, if its output is not a code word, or if the
+                            // recovered IODnav is not the one of the received words, then
+                            // the pages do not belong together.
+                            std::vector<bool> erased(INAV_RS_BUFFER_LENGTH, false);
+                            for (const int position : erasure_positions)
+                                {
+                                    erased[position < static_cast<int>(INAV_RS_INFO_VECTOR_LENGTH) ? position : position - 137] = true;
+                                }
+                            for (size_t i = 0; i < INAV_RS_BUFFER_LENGTH; i++)
+                                {
+                                    if (!erased[i] && rs_buffer[i] != received_buffer[i])
+                                        {
+                                            result = -1;
+                                        }
+                                }
+                            if (result >= 0)
+                                {
+                                    std::vector<uint8_t> code_word = rs_buffer;
+                                    if (rs->decode(code_word, std::vector<int>()) != 0)
+                                        {
+                                            result = -1;
+                                        }
+                                }
+                            const int32_t recovered_IODnav = (static_cast<int32_t>(rs_buffer[1]) << 2) + (rs_buffer[0] % 4);
+                            if (result >= 0 && info_page_received && recovered_IODnav != current_IODnav)
+                                {
+                                    result = -1;
+                                }
+                            if (result >= 0)
+                                {
+                                    // IODnav for the regenerated Words 2 to 4
+                                    current_IODnav = recovered_IODnav;
+                                    current_IODnav_valid = true;
+                                }
+                        }
+                    if (result < 0)
+                        {
+                            // Start again with the pages to come
+                            rs_buffer = std::vector<uint8_t>(INAV_RS_BUFFER_LENGTH, 0);
+                            inav_rs_pages = std::vector<int>(8, 0);
+                            current_IODnav_valid = false;
+                        }
 
                     // if decoding ok
                     if (result >= 0)
@@ -1114,6 +1242,7 @@ int32_t Galileo_Inav_Message::page_jk_decoder(const char* data_jk)
             spare_5 = static_cast<double>(read_navigation_unsigned(data_jk_bits, SPARE_5_BIT));
             DLOG(INFO) << "spare_5= " << spare_5;
             flag_iono_and_GST = true;  // set to false externally
+            flag_ephemeris_word_5 = true;
             flag_iono_model_valid = true;
             ++word_5_generation;
             flag_TOW_set = true;  // set to false externally
@@ -1185,7 +1314,10 @@ int32_t Galileo_Inav_Message::page_jk_decoder(const char* data_jk)
             M0_7 = static_cast<double>(read_navigation_signed(data_jk_bits, M0_7_BIT));
             M0_7 = M0_7 * M0_7_LSB;
             DLOG(INFO) << "M0_7= " << M0_7;
+            // Word 7 starts an almanac set
+            forget_almanac_words();
             flag_almanac_1 = true;
+            almanac_word_7_page_part = page_part_counter;
             DLOG(INFO) << "flag_tow_set" << flag_TOW_set;
             break;
 
@@ -1223,7 +1355,15 @@ int32_t Galileo_Inav_Message::page_jk_decoder(const char* data_jk)
             Omega_dot_8 = static_cast<double>(read_navigation_signed(data_jk_bits, OMEGA_DOT_8_BIT));
             Omega_dot_8 = Omega_dot_8 * OMEGA_DOT_8_LSB;
             DLOG(INFO) << "Omega_dot_8= " << Omega_dot_8;
-            flag_almanac_2 = true;
+            // Word 8 follows the word 7 of its set in the same subframe
+            if (flag_almanac_1 && !flag_almanac_2 && (page_part_counter - almanac_word_7_page_part) < GALILEO_INAV_SUBFRAME_PAGE_PARTS && IOD_a_8 == IOD_a_7)
+                {
+                    flag_almanac_2 = true;
+                }
+            else
+                {
+                    forget_almanac_words();
+                }
             DLOG(INFO) << "flag_tow_set" << flag_TOW_set;
             break;
 
@@ -1263,7 +1403,16 @@ int32_t Galileo_Inav_Message::page_jk_decoder(const char* data_jk)
             delta_i_9 = static_cast<double>(read_navigation_signed(data_jk_bits, DELTA_I_9_BIT));
             delta_i_9 = delta_i_9 * DELTA_I_9_LSB;
             DLOG(INFO) << "delta_i_9= " << delta_i_9;
-            flag_almanac_3 = true;
+            // Word 9 comes in the subframe after words 7 and 8 of its set
+            if (flag_almanac_2 && !flag_almanac_3 && (page_part_counter - almanac_word_7_page_part) < 2 * GALILEO_INAV_SUBFRAME_PAGE_PARTS && IOD_a_9 == IOD_a_7)
+                {
+                    flag_almanac_3 = true;
+                    almanac_word_9_page_part = page_part_counter;
+                }
+            else
+                {
+                    forget_almanac_words();
+                }
             DLOG(INFO) << "flag_tow_set" << flag_TOW_set;
             break;
 
@@ -1311,7 +1460,15 @@ int32_t Galileo_Inav_Message::page_jk_decoder(const char* data_jk)
                                 read_navigation_unsigned(data_jk_bits, A_1_G_10_BIT) == 0x0FFFU &&
                                 read_navigation_unsigned(data_jk_bits, T_0_G_10_BIT) == 0x00FFU &&
                                 read_navigation_unsigned(data_jk_bits, WN_0_G_10_BIT) == 0x003FU);
-            flag_almanac_4 = true;
+            // Word 10 follows the word 9 of its set in the same subframe
+            if (flag_almanac_3 && !flag_almanac_4 && (page_part_counter - almanac_word_9_page_part) < GALILEO_INAV_SUBFRAME_PAGE_PARTS && IOD_a_10 == IOD_a_7)
+                {
+                    flag_almanac_4 = true;
+                }
+            else
+                {
+                    forget_almanac_words();
+                }
             DLOG(INFO) << "flag_tow_set" << flag_TOW_set;
             nav_bits_word_10 = data_jk_bits.to_string().substr(86, 42);
             break;

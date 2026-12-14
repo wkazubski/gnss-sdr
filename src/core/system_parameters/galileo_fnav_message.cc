@@ -121,6 +121,7 @@ void Galileo_Fnav_Message::decode_page(const std::string& data)
             flag_TOW_1 = true;
             flag_TOW_set = true;
             flag_iono_and_GST = true;  // set to false externally
+            flag_ephemeris_page_1 = true;
             flag_iono_model_valid = true;
             break;
         case 2:  // Ephemeris (1/3) and GST
@@ -317,15 +318,14 @@ int64_t Galileo_Fnav_Message::read_navigation_signed(const std::bitset<GALILEO_F
 
 bool Galileo_Fnav_Message::have_new_ephemeris()  // Check if we have a new ephemeris stored in the galileo navigation class
 {
-    if ((flag_ephemeris_1 == true) && (flag_ephemeris_2 == true) && (flag_ephemeris_3 == true) && (flag_iono_and_GST == true))
+    if ((flag_ephemeris_1 == true) && (flag_ephemeris_2 == true) && (flag_ephemeris_3 == true) && (flag_ephemeris_page_1 == true))
         {
             // if all ephemeris pages have the same IOD, then they belong to the same block
             if ((FNAV_IODnav_1 == FNAV_IODnav_2) && (FNAV_IODnav_3 == FNAV_IODnav_4) && (FNAV_IODnav_1 == FNAV_IODnav_3))
                 {
                     DLOG(INFO) << "Ephemeris (1, 2, 3) have been received and belong to the same batch";
-                    flag_ephemeris_1 = false;  // clear the flag
-                    flag_ephemeris_2 = false;  // clear the flag
-                    flag_ephemeris_3 = false;  // clear the flag
+                    // words 2, 3 and 4 serve the next word 1 with the same IODnav
+                    flag_ephemeris_page_1 = false;
                     flag_all_ephemeris = true;
                     IOD_ephemeris = FNAV_IODnav_1;
                     DLOG(INFO) << "Batch number: " << IOD_ephemeris;

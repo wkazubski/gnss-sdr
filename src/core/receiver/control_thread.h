@@ -166,6 +166,9 @@ private:
      * Read initial GNSS assistance from SUPL server or local XML files
      */
     void assist_GNSS();
+#if USE_SUPL_LPP
+    void request_supl_lpp_assistance();
+#endif
 
     void telecommand_listener();
     void keyboard_listener();
@@ -187,6 +190,12 @@ private:
     const std::string glo_utc_default_xml_filename_ = "./glo_utc_model.xml";
     const std::string gal_almanac_default_xml_filename_ = "./gal_almanac.xml";
     const std::string gps_almanac_default_xml_filename_ = "./gps_almanac.xml";
+    const std::string glo_almanac_default_xml_filename_ = "./glo_gnav_almanac.xml";
+    const std::string eph_bds_default_xml_filename_ = "./bds_dnav_ephemeris.xml";
+    const std::string bds_iono_default_xml_filename_ = "./bds_dnav_iono.xml";
+    const std::string bds_utc_default_xml_filename_ = "./bds_dnav_utc_model.xml";
+    const std::string bds_almanac_default_xml_filename_ = "./bds_dnav_almanac.xml";
+    const std::string qzss_utc_default_xml_filename_ = "./qzss_utc_model.xml";
 
     const std::string control_message_queue_name_ = "receiver_control_queue";
 
